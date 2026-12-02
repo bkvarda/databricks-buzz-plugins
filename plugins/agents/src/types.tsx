@@ -28,7 +28,7 @@ import { ensureAgentSandbox, SANDBOX_PROMPT, sandboxFor, sandboxTools } from "./
 import { normalizeSkills, resolveSkills, type SkillApi, skillCatalogFor, skillsNote, skillsSection, skillTools } from "./skills";
 import { installSkills } from "./skills-sandbox";
 import { plainText, type Session, Sessions } from "./state";
-import { genieQuestion } from "./genie-context";
+import { genieQuestion, readRoot, turnContext } from "./genie-context";
 import { type AgentKind, AgentForm, type CustomAgent, type DatabricksConfig, SettingsTab } from "./ui";
 
 type Tab<C> = NonNullable<AgentType<C>["tabs"]>[number];
@@ -384,13 +384,23 @@ export function registerTypes(agents: Agents, kit: HarnessKit, service: Databric
     }
   }
 
+  /** A Genie question from the kit's turn prompt; a new Genie conversation also gets the thread's first message, read
+   * with Buzz's `read` tool when the kit's latest messages no longer include it. */
+  async function genieAsk(delivery: Delivery, conversation: HarnessConversation, request: string, text: string, resumed: boolean) {
+    const parsed = turnContext(text);
+    const context = { ...parsed, ...((conversation.root ?? parsed.root) && { root: conversation.root ?? parsed.root }) };
+    const needsRoot = !resumed && context.root && !context.messages.some((message) => message.id === context.root);
+    const root = needsRoot ? await readRoot(kit.tools(delivery.agent, conversation), context.root!) : undefined;
+    return genieQuestion(request, context, { resumed, ...(root && { root }) });
+  }
+
   async function genieOneTurn(delivery: Delivery, config: DatabricksConfig, conversation: HarnessConversation, signal: AbortSignal, report: TurnReporter) {
     const request = deliveredText(delivery) || "What can I ask you about?";
     const session = sessions.get(delivery.agent.key, conversation.key);
     // Genie One reads only its question: a new conversation is shown the Buzz one so far, a resumed one what's new.
     const resumed = Boolean(session.genieOneConversationId && session.genieOneCursor);
     const prompt = await kit.turnPrompt(delivery, conversation, resumed ? { cursor: session.genieOneCursor! } : {});
-    const question = genieQuestion(request, prompt.text, resumed);
+    const question = await genieAsk(delivery, conversation, request, prompt.text, resumed);
     report.step({ tool: "Asking Genie One", target: request });
     let shown = 0;
     let started = false;
@@ -432,7 +442,7 @@ export function registerTypes(agents: Agents, kit: HarnessKit, service: Databric
     // As for Genie One: the space reads only its question.
     const resumed = Boolean(session.genieConversationId && session.genieCursor);
     const prompt = await kit.turnPrompt(delivery, conversation, resumed ? { cursor: session.genieCursor! } : {});
-    const question = genieQuestion(request, prompt.text, resumed);
+    const question = await genieAsk(delivery, conversation, request, prompt.text, resumed);
     report.step({ tool: `Asking ${agent.label}`, target: request });
     let status = "";
     let started = false;
