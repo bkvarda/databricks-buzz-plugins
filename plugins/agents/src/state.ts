@@ -11,6 +11,9 @@ export type Session = {
   /** Genie agents keep Genie's own conversation per Buzz conversation. */
   genieConversationId?: string;
   genieOneConversationId?: string;
+  /** The kit's cursor for what each Genie conversation has been shown of the Buzz one (see ./genie-context.ts). */
+  genieCursor?: string;
+  genieOneCursor?: string;
   /** A Sandbox agent's Claude Code, Codex or Pi session, kept on its Sandbox. */
   remote?: { harness: string; id: string };
   updatedAt: number;

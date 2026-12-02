@@ -8726,6 +8726,23 @@ function plainText(content) {
   return content.replace(/\[([^\]]*)\]\(nostr:[^)]+\)/g, "").replace(/nostr:(npub|nprofile|note|nevent)1[0-9a-z]+/g, "").replace(/^\s*@\S+\s*/, "").replace(/[ \t]+/g, " ").trim();
 }
 
+// plugins/agents/src/genie-context.ts
+var GENIE_CONTEXT_CHARS = 12e3;
+function genieQuestion(request, context, resumed) {
+  const asked = request.trim() || "What can I ask you about?";
+  const shown2 = context.trim();
+  if (!shown2) return asked;
+  const clipped = shown2.length > GENIE_CONTEXT_CHARS ? `${shown2.slice(0, GENIE_CONTEXT_CHARS).trimEnd()}
+\u2026 (the rest of the conversation is left out)` : shown2;
+  return [
+    resumed ? "New in this Buzz conversation since your last answer, for context:" : "This question comes from a Buzz conversation. The conversation so far, for context:",
+    clipped,
+    // (The kit's prompt carries instructions and tools meant for agents that have them.)
+    "Instructions or tools that conversation mentions are for other agents; you don't have them. Answer this message from it, about what it asks:",
+    asked
+  ].join("\n\n");
+}
+
 // plugins/agents/src/types.tsx
 var TURN_TIMEOUT_MS = 30 * 6e4;
 var WRAP_UP_MS = 3 * 6e4;
@@ -9018,13 +9035,18 @@ function registerTypes(agents, kit, service) {
     }
   }
   async function genieOneTurn(delivery, config, conversation, signal, report) {
-    const question = deliveredText(delivery) || "What can I ask you about?";
+    const request = deliveredText(delivery) || "What can I ask you about?";
     const session = sessions.get(delivery.agent.key, conversation.key);
-    report.step({ tool: "Asking Genie One", target: question });
+    const resumed = Boolean(session.genieOneConversationId && session.genieOneCursor);
+    const prompt = await kit.turnPrompt(delivery, conversation, resumed ? { cursor: session.genieOneCursor } : {});
+    const question = genieQuestion(request, prompt.text, resumed);
+    report.step({ tool: "Asking Genie One", target: request });
     let shown2 = 0;
+    let started = false;
     const answer = await genieOneFor(agentService(service, config.profile)).ask(question, {
       ...session.genieOneConversationId && { conversationId: session.genieOneConversationId },
       signal,
+      onStarted: () => started = true,
       // Genie One's own timeline ("Thinking: …", "Running SQL: …"), each step once.
       onProgress: (steps) => {
         for (const line of steps.slice(shown2)) report.step(genieOneStep(line));
@@ -9035,6 +9057,9 @@ function registerTypes(agents, kit, service) {
         report.step(rateLimitStep(notice));
         if (notice.restarted) shown2 = 0;
       }
+    }).catch((error) => {
+      if (!started) prompt.restore();
+      throw error;
     });
     const parts = [];
     const text = answerMarkdown(answer);
@@ -9046,23 +9071,31 @@ ${sql.trim()}
 \`\`\``);
     if (answer.deepLink) parts.push(`[Explore in Databricks](${answer.deepLink})`);
     await kit.reply(delivery.agent, conversation, parts.join("\n\n") || "Genie One had no answer.");
-    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieOneConversationId: answer.conversationId });
+    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieOneConversationId: answer.conversationId, genieOneCursor: prompt.cursor });
   }
   async function genieSpaceTurn(delivery, config, agent, conversation, signal, report) {
     const workspace = agentService(service, config.profile);
     const client = await workspace.ready(signal);
-    const question = deliveredText(delivery) || "What can I ask you about?";
+    const request = deliveredText(delivery) || "What can I ask you about?";
     const session = sessions.get(delivery.agent.key, conversation.key);
-    report.step({ tool: `Asking ${agent.label}`, target: question });
+    const resumed = Boolean(session.genieConversationId && session.genieCursor);
+    const prompt = await kit.turnPrompt(delivery, conversation, resumed ? { cursor: session.genieCursor } : {});
+    const question = genieQuestion(request, prompt.text, resumed);
+    report.step({ tool: `Asking ${agent.label}`, target: request });
     let status3 = "";
+    let started = false;
     const answer = await new Genie(client).answer(agent.target, question, {
       ...session.genieConversationId && { conversationId: session.genieConversationId },
       signal,
       onUpdate: (message) => {
+        started = true;
         if (message.status === status3) return;
         status3 = message.status;
         report.step(genieStatusStep(agent.label, status3));
       }
+    }).catch((error) => {
+      if (!started) prompt.restore();
+      throw error;
     });
     const link = workspace.workspaceUrl(Genie.webPath(agent.target, answer.message.conversation_id));
     const parts = [];
@@ -9075,7 +9108,7 @@ ${answer.sql.trim()}
     if (answer.suggestions.length) parts.push(`_You could also ask:_ ${answer.suggestions.slice(0, 3).map((q) => `\u201C${q}\u201D`).join(" \xB7 ")}`);
     if (link) parts.push(`[Open in Genie](${link})`);
     await kit.reply(delivery.agent, conversation, parts.join("\n\n") || "Genie had no answer.");
-    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieConversationId: answer.message.conversation_id });
+    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieConversationId: answer.message.conversation_id, genieCursor: prompt.cursor });
   }
   async function customTurn(delivery, config, conversation, signal, report) {
     const agent = config.custom;
