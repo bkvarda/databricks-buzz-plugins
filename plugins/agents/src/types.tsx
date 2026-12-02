@@ -384,14 +384,20 @@ export function registerTypes(agents: Agents, kit: HarnessKit, service: Databric
     }
   }
 
-  /** A Genie question from the kit's turn prompt; a new Genie conversation also gets the thread's first message, read
-   * with Buzz's `read` tool when the kit's latest messages no longer include it. */
-  async function genieAsk(delivery: Delivery, conversation: HarnessConversation, request: string, text: string, resumed: boolean) {
+  /** A Genie question from the kit's turn prompt. A new Genie conversation also gets the thread's first message, read
+   * with Buzz's `read` tool when the kit's latest messages no longer include it; when that read fails, the root stays
+   * pending (`rootPending`) and a later, resumed turn reads it again, until Genie has been shown it. */
+  async function genieAsk(delivery: Delivery, conversation: HarnessConversation, request: string, text: string, resumed: boolean, pending: boolean) {
     const parsed = turnContext(text);
-    const context = { ...parsed, ...((conversation.root ?? parsed.root) && { root: conversation.root ?? parsed.root }) };
-    const needsRoot = !resumed && context.root && !context.messages.some((message) => message.id === context.root);
-    const root = needsRoot ? await readRoot(kit.tools(delivery.agent, conversation), context.root!) : undefined;
-    return genieQuestion(request, context, { resumed, ...(root && { root }) });
+    const rootId = conversation.root ?? parsed.root;
+    const context = { ...parsed, ...(rootId && { root: rootId }) };
+    const inMessages = Boolean(rootId && parsed.messages.some((message) => message.id === rootId));
+    // A mention that starts its thread is the root: it's the request itself.
+    const own = rootId === (delivery.trigger as { event?: { id?: string } }).event?.id;
+    const needsRoot = Boolean(rootId && !own && (resumed ? pending : !inMessages));
+    const root = needsRoot ? await readRoot(kit.tools(delivery.agent, conversation), rootId!) : undefined;
+    const rootPending = needsRoot && !root;
+    return { question: genieQuestion(request, context, { resumed, ...(root && { root }), ...(rootPending && { rootUnread: true }) }), rootPending };
   }
 
   async function genieOneTurn(delivery: Delivery, config: DatabricksConfig, conversation: HarnessConversation, signal: AbortSignal, report: TurnReporter) {
@@ -400,7 +406,7 @@ export function registerTypes(agents: Agents, kit: HarnessKit, service: Databric
     // Genie One reads only its question: a new conversation is shown the Buzz one so far, a resumed one what's new.
     const resumed = Boolean(session.genieOneConversationId && session.genieOneCursor);
     const prompt = await kit.turnPrompt(delivery, conversation, resumed ? { cursor: session.genieOneCursor! } : {});
-    const question = await genieAsk(delivery, conversation, request, prompt.text, resumed);
+    const { question, rootPending } = await genieAsk(delivery, conversation, request, prompt.text, resumed, Boolean(session.genieOneRootPending));
     report.step({ tool: "Asking Genie One", target: request });
     let shown = 0;
     let started = false;
@@ -431,7 +437,7 @@ export function registerTypes(agents: Agents, kit: HarnessKit, service: Databric
     if (sql) parts.push(`\`\`\`sql\n${sql.trim()}\n\`\`\``);
     if (answer.deepLink) parts.push(`[Explore in Databricks](${answer.deepLink})`);
     await kit.reply(delivery.agent, conversation, parts.join("\n\n") || "Genie One had no answer.");
-    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieOneConversationId: answer.conversationId, genieOneCursor: prompt.cursor });
+    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieOneConversationId: answer.conversationId, genieOneCursor: prompt.cursor, genieOneRootPending: rootPending || undefined });
   }
 
   async function genieSpaceTurn(delivery: Delivery, config: DatabricksConfig, agent: CustomAgent, conversation: HarnessConversation, signal: AbortSignal, report: TurnReporter) {
@@ -442,7 +448,7 @@ export function registerTypes(agents: Agents, kit: HarnessKit, service: Databric
     // As for Genie One: the space reads only its question.
     const resumed = Boolean(session.genieConversationId && session.genieCursor);
     const prompt = await kit.turnPrompt(delivery, conversation, resumed ? { cursor: session.genieCursor! } : {});
-    const question = await genieAsk(delivery, conversation, request, prompt.text, resumed);
+    const { question, rootPending } = await genieAsk(delivery, conversation, request, prompt.text, resumed, Boolean(session.genieRootPending));
     report.step({ tool: `Asking ${agent.label}`, target: request });
     let status = "";
     let started = false;
@@ -468,7 +474,7 @@ export function registerTypes(agents: Agents, kit: HarnessKit, service: Databric
     if (answer.suggestions.length) parts.push(`_You could also ask:_ ${answer.suggestions.slice(0, 3).map((q) => `“${q}”`).join(" · ")}`);
     if (link) parts.push(`[Open in Genie](${link})`);
     await kit.reply(delivery.agent, conversation, parts.join("\n\n") || "Genie had no answer.");
-    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieConversationId: answer.message.conversation_id, genieCursor: prompt.cursor });
+    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieConversationId: answer.message.conversation_id, genieCursor: prompt.cursor, genieRootPending: rootPending || undefined });
   }
 
   async function customTurn(delivery: Delivery, config: DatabricksConfig, conversation: HarnessConversation, signal: AbortSignal, report: TurnReporter) {

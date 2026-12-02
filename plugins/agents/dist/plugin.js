@@ -8767,7 +8767,7 @@ function rootContent(text, root) {
 var clip4 = (text, size) => text.length > size ? `${text.slice(0, size).trimEnd()} \u2026` : text;
 function genieQuestion(request, context, options) {
   const asked = request.trim() || "What can I ask you about?";
-  const rootText = options.root?.trim() || context.messages.find((message) => message.id === context.root)?.content.trim();
+  const rootText = options.root?.trim() || (options.resumed ? void 0 : context.messages.find((message) => message.id === context.root)?.content.trim());
   const others = context.messages.filter((message) => message.id !== context.root);
   const kept = [];
   let room = CONTEXT_CHARS;
@@ -8786,8 +8786,9 @@ function genieQuestion(request, context, options) {
   const left = others.length - kept.length;
   const older = left > 0 || context.truncated;
   const parts = [`This question comes from a thread in Buzz${options.resumed ? ", where you answered before" : ""}.`];
-  if (rootText && !options.resumed) parts.push(`The thread's first message:
+  if (rootText) parts.push(`The thread's first message${options.resumed ? ", which you weren't shown before" : ""}:
 ${clip4(rootText, ROOT_CHARS)}`);
+  else if (options.rootUnread) parts.push("The thread's first message, usually what it's about, couldn't be read this time; don't take it to be one of the messages below.");
   if (kept.length)
     parts.push(
       `${options.resumed ? "New in the thread since your last answer" : "Messages in the thread"}${older ? ` (the latest${left > 0 ? `; ${left} older one${left === 1 ? "" : "s"} left out` : ""}; earlier ones aren't shown)` : ""}:
@@ -9090,19 +9091,23 @@ function registerTypes(agents, kit, service) {
       throw error;
     }
   }
-  async function genieAsk(delivery, conversation, request, text, resumed) {
+  async function genieAsk(delivery, conversation, request, text, resumed, pending) {
     const parsed = turnContext(text);
-    const context = { ...parsed, ...(conversation.root ?? parsed.root) && { root: conversation.root ?? parsed.root } };
-    const needsRoot = !resumed && context.root && !context.messages.some((message) => message.id === context.root);
-    const root = needsRoot ? await readRoot(kit.tools(delivery.agent, conversation), context.root) : void 0;
-    return genieQuestion(request, context, { resumed, ...root && { root } });
+    const rootId = conversation.root ?? parsed.root;
+    const context = { ...parsed, ...rootId && { root: rootId } };
+    const inMessages = Boolean(rootId && parsed.messages.some((message) => message.id === rootId));
+    const own = rootId === delivery.trigger.event?.id;
+    const needsRoot = Boolean(rootId && !own && (resumed ? pending : !inMessages));
+    const root = needsRoot ? await readRoot(kit.tools(delivery.agent, conversation), rootId) : void 0;
+    const rootPending = needsRoot && !root;
+    return { question: genieQuestion(request, context, { resumed, ...root && { root }, ...rootPending && { rootUnread: true } }), rootPending };
   }
   async function genieOneTurn(delivery, config, conversation, signal, report) {
     const request = deliveredText(delivery) || "What can I ask you about?";
     const session = sessions.get(delivery.agent.key, conversation.key);
     const resumed = Boolean(session.genieOneConversationId && session.genieOneCursor);
     const prompt = await kit.turnPrompt(delivery, conversation, resumed ? { cursor: session.genieOneCursor } : {});
-    const question = await genieAsk(delivery, conversation, request, prompt.text, resumed);
+    const { question, rootPending } = await genieAsk(delivery, conversation, request, prompt.text, resumed, Boolean(session.genieOneRootPending));
     report.step({ tool: "Asking Genie One", target: request });
     let shown2 = 0;
     let started = false;
@@ -9134,7 +9139,7 @@ ${sql.trim()}
 \`\`\``);
     if (answer.deepLink) parts.push(`[Explore in Databricks](${answer.deepLink})`);
     await kit.reply(delivery.agent, conversation, parts.join("\n\n") || "Genie One had no answer.");
-    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieOneConversationId: answer.conversationId, genieOneCursor: prompt.cursor });
+    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieOneConversationId: answer.conversationId, genieOneCursor: prompt.cursor, genieOneRootPending: rootPending || void 0 });
   }
   async function genieSpaceTurn(delivery, config, agent, conversation, signal, report) {
     const workspace = agentService(service, config.profile);
@@ -9143,7 +9148,7 @@ ${sql.trim()}
     const session = sessions.get(delivery.agent.key, conversation.key);
     const resumed = Boolean(session.genieConversationId && session.genieCursor);
     const prompt = await kit.turnPrompt(delivery, conversation, resumed ? { cursor: session.genieCursor } : {});
-    const question = await genieAsk(delivery, conversation, request, prompt.text, resumed);
+    const { question, rootPending } = await genieAsk(delivery, conversation, request, prompt.text, resumed, Boolean(session.genieRootPending));
     report.step({ tool: `Asking ${agent.label}`, target: request });
     let status3 = "";
     let started = false;
@@ -9171,7 +9176,7 @@ ${answer.sql.trim()}
     if (answer.suggestions.length) parts.push(`_You could also ask:_ ${answer.suggestions.slice(0, 3).map((q) => `\u201C${q}\u201D`).join(" \xB7 ")}`);
     if (link) parts.push(`[Open in Genie](${link})`);
     await kit.reply(delivery.agent, conversation, parts.join("\n\n") || "Genie had no answer.");
-    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieConversationId: answer.message.conversation_id, genieCursor: prompt.cursor });
+    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieConversationId: answer.message.conversation_id, genieCursor: prompt.cursor, genieRootPending: rootPending || void 0 });
   }
   async function customTurn(delivery, config, conversation, signal, report) {
     const agent = config.custom;

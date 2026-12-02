@@ -14,6 +14,9 @@ export type Session = {
   /** The kit's cursor for what each Genie conversation has been shown of the Buzz one (see ./genie-context.ts). */
   genieCursor?: string;
   genieOneCursor?: string;
+  /** The thread's first message couldn't be read for that Genie conversation yet; the next turn tries again. */
+  genieRootPending?: boolean;
+  genieOneRootPending?: boolean;
   /** A Sandbox agent's Claude Code, Codex or Pi session, kept on its Sandbox. */
   remote?: { harness: string; id: string };
   updatedAt: number;

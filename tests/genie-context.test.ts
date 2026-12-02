@@ -78,13 +78,17 @@ describe("the question a Genie agent is asked", () => {
   });
 
   it("on a resumed conversation: the newest messages kept within CONTEXT_CHARS, and no root", () => {
-    const question = genieQuestion(PROMPTS.request, turnContext(PROMPTS.resumed), { resumed: true, root: "ignored" });
+    const question = genieQuestion(PROMPTS.request, turnContext(PROMPTS.resumed), { resumed: true });
     expect(question).toMatch(/^This question comes from a thread in Buzz, where you answered before\.\n\nNew in the thread since your last answer \(the latest; 2 older ones left out; earlier ones aren't shown\):/);
     expect(question).toContain("Ann: Final agreed estimate: 42 units");
     expect(question).toContain(`Ann: ${"3".repeat(3500)}`);
     expect(question).toContain(`Ann: ${"2".repeat(3500)}`);
     expect(question).not.toContain("1".repeat(3500));
-    expect(question).not.toContain("ignored");
+    expect(question).not.toContain("first message");
+    // A root given on resume is one that couldn't be read before.
+    expect(genieQuestion(PROMPTS.request, turnContext(PROMPTS.resumed), { resumed: true, root: "Task 501" })).toContain("The thread's first message, which you weren't shown before:\nTask 501");
+    // One that couldn't be read is said to be missing, so Genie doesn't take another message for it.
+    expect(genieQuestion(PROMPTS.request, turnContext(PROMPTS.long), { resumed: false, rootUnread: true })).toContain("The thread's first message, usually what it's about, couldn't be read this time");
     expect(question.length).toBeLessThan(CONTEXT_CHARS + 600);
   });
 
@@ -120,6 +124,8 @@ function fakeKit() {
   const replies: { root: string; text: string }[] = [];
   const reads: string[] = [];
   let restored = 0;
+  // How many of the next `read` calls fail, as a temporary Buzz error would.
+  const failing = { reads: 0 };
   const kit = {
     conversation: async (delivery: { trigger: { root: keyof typeof ROOTS } }) => {
       const name = delivery.trigger.root;
@@ -150,6 +156,10 @@ function fakeKit() {
     tools: () => async (message: { id: unknown; params: { name: string; arguments: { thread: string } } }) => {
       const root = message.params.arguments.thread;
       reads.push(root);
+      if (failing.reads > 0) {
+        failing.reads--;
+        throw new Error("temporary Buzz read failure");
+      }
       const name = (Object.keys(ROOTS) as (keyof typeof ROOTS)[]).find((key) => ROOTS[key] === root)!;
       const [first, ...rest] = THREADS[name]!;
       const lines = [`thread ${root} in chan`, `${first!.id} from ${"4".repeat(64)} "${first!.author}" at 2026-12-02T21:00Z: ${first!.content}`];
@@ -161,7 +171,7 @@ function fakeKit() {
     systemPrompt: async () => "",
     standalonePrompt: (_agent: unknown, text: string) => text,
   };
-  return { kit, prompts, replies, reads, restoredCount: () => restored };
+  return { kit, prompts, replies, reads, failing, restoredCount: () => restored };
 }
 
 function setup() {
@@ -172,12 +182,12 @@ function setup() {
   const fake = fakeKit();
   registerTypes(agents as never, fake.kit as never, fakeService({} as never).service as never);
   // A mention in a thread; resolves with the turn's outcome, which Buzz waits on.
-  const mention = async (config: Record<string, unknown>, root: keyof typeof ROOTS, content: string) => {
+  const mention = async (config: Record<string, unknown>, root: keyof typeof ROOTS, content: string, id?: string) => {
     let done: Promise<unknown> | undefined;
     await type!.run!({
       agent: { key: "agent-1", pubkey: GENIE_KEY, name: "Genie" },
       config,
-      trigger: { type: "mention", root, event: { content, pubkey: OWNER } },
+      trigger: { type: "mention", root, event: { content, pubkey: OWNER, ...(id && { id }) } },
       signal: new AbortController().signal,
       acknowledged() {},
       workingUntil: (outcome: Promise<unknown>) => void (done = outcome),
@@ -336,5 +346,79 @@ describe("a Genie space agent", () => {
     vi.spyOn(Genie.prototype, "answer").mockRejectedValue(new Error("space not found"));
     await mention(config, "t502", HANDOFF);
     expect(restoredCount()).toBe(1);
+  });
+});
+
+// Poker's review of 9905ddc: a failed root read must not leave the Genie conversation without its task for good.
+describe("a root read that fails", () => {
+  const twelve = () => Array.from({ length: 12 }, (_, n) => reply(n + 2, `Routine progress ${n}`));
+  const space = { kind: "custom", custom: { kind: "genie", target: "space-1", label: "Acme Genie" } };
+
+  it("stays pending for Genie One until a later turn reads it, then isn't read again", async () => {
+    const { mention, reads, failing, sessions } = setup();
+    const asked: string[] = [];
+    vi.spyOn(GenieOne.prototype, "ask").mockImplementation(async (question) => (asked.push(question), genieOneAnswer("g1")));
+    failing.reads = 1;
+    await withMessages("t501", twelve(), async () => {
+      await mention({ kind: "genie-one" }, "t501", HANDOFF);
+      expect(asked[0]).toContain("couldn't be read this time");
+      expect(asked[0]).not.toContain("Task 501: Size");
+      expect(sessions.get("agent-1", "chan/t501")).toMatchObject({ genieOneConversationId: "g1", genieOneCursor: "13", genieOneRootPending: true });
+      await mention({ kind: "genie-one" }, "t501", "What is the assignment?");
+      expect(asked[1]).toContain("The thread's first message, which you weren't shown before:\n📌 **Task 501: Size the Lakebase POC**");
+      expect(sessions.get("agent-1", "chan/t501").genieOneRootPending).toBeUndefined();
+      await mention({ kind: "genie-one" }, "t501", "And the peak?");
+    });
+    expect(reads).toEqual([ROOTS.t501, ROOTS.t501]);
+    expect(asked[2]).not.toContain("Task 501: Size");
+  });
+
+  it("stays pending across failures, and for a Genie space too", async () => {
+    const { mention, reads, failing, sessions } = setup();
+    const asked: string[] = [];
+    vi.spyOn(Genie.prototype, "answer").mockImplementation(async (_space, question) => (asked.push(question), { message: { conversation_id: "gs-1", status: "COMPLETED" }, text: "ok", suggestions: [] }) as never);
+    failing.reads = 2;
+    await withMessages("t502", twelve(), async () => {
+      await mention(space, "t502", HANDOFF);
+      await mention(space, "t502", "What is the assignment?");
+      expect(sessions.get("agent-1", "chan/t502")).toMatchObject({ genieConversationId: "gs-1", genieRootPending: true });
+      await mention(space, "t502", "And now?");
+    });
+    expect(reads).toHaveLength(3);
+    expect(asked.slice(0, 2).every((q) => q.includes("couldn't be read this time"))).toBe(true);
+    expect(asked[2]).toContain("Task 502: Draft the Unity Catalog migration note");
+    expect(sessions.get("agent-1", "chan/t502")).toMatchObject({ genieCursor: "13" });
+    expect(sessions.get("agent-1", "chan/t502").genieRootPending).toBeUndefined();
+  });
+
+  it("isn't pending when Genie never took the question: the next turn starts over and reads it", async () => {
+    const { mention, reads, failing, sessions } = setup();
+    let fail = true;
+    const asked: string[] = [];
+    vi.spyOn(GenieOne.prototype, "ask").mockImplementation(async (question) => {
+      if (fail) throw new Error("Genie One is unavailable");
+      asked.push(question);
+      return genieOneAnswer("g1");
+    });
+    failing.reads = 1;
+    await withMessages("t501", twelve(), async () => {
+      await mention({ kind: "genie-one" }, "t501", HANDOFF);
+      expect(sessions.get("agent-1", "chan/t501").genieOneRootPending).toBeUndefined();
+      fail = false;
+      await mention({ kind: "genie-one" }, "t501", HANDOFF);
+    });
+    expect(reads).toHaveLength(2);
+    expect(asked[0]).toContain("The thread's first message:\n📌 **Task 501: Size the Lakebase POC**");
+  });
+
+  it("isn't read, or pending, when the mention is the root itself", async () => {
+    const { mention, reads, sessions } = setup();
+    const asked: string[] = [];
+    vi.spyOn(GenieOne.prototype, "ask").mockImplementation(async (question) => (asked.push(question), genieOneAnswer("g1")));
+    // (Twelve replies, so the root isn't among the kit's messages.)
+    await withMessages("t501", twelve(), () => mention({ kind: "genie-one" }, "t501", "How many CUs?", ROOTS.t501));
+    expect(reads).toEqual([]);
+    expect(asked[0]).not.toContain("couldn't be read");
+    expect(sessions.get("agent-1", "chan/t501").genieOneRootPending).toBeUndefined();
   });
 });

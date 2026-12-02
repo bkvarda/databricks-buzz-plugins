@@ -75,9 +75,10 @@ const clip = (text: string, size: number) => (text.length > size ? `${text.slice
  * The question for Genie: the thread's first message when it's given, then the context's other messages, newest kept
  * within CONTEXT_CHARS (saying how many older ones are left out), then `request`, the mention's own text.
  */
-export function genieQuestion(request: string, context: TurnContext, options: Readonly<{ resumed: boolean; root?: string }>): string {
+export function genieQuestion(request: string, context: TurnContext, options: Readonly<{ resumed: boolean; root?: string; rootUnread?: boolean }>): string {
   const asked = request.trim() || "What can I ask you about?";
-  const rootText = options.root?.trim() || context.messages.find((message) => message.id === context.root)?.content.trim();
+  // A resumed conversation was shown the root before, unless it's given again (it couldn't be read then).
+  const rootText = options.root?.trim() || (options.resumed ? undefined : context.messages.find((message) => message.id === context.root)?.content.trim());
   const others = context.messages.filter((message) => message.id !== context.root);
   const kept: string[] = [];
   let room = CONTEXT_CHARS;
@@ -97,7 +98,8 @@ export function genieQuestion(request: string, context: TurnContext, options: Re
   const left = others.length - kept.length;
   const older = left > 0 || context.truncated;
   const parts = [`This question comes from a thread in Buzz${options.resumed ? ", where you answered before" : ""}.`];
-  if (rootText && !options.resumed) parts.push(`The thread's first message:\n${clip(rootText, ROOT_CHARS)}`);
+  if (rootText) parts.push(`The thread's first message${options.resumed ? ", which you weren't shown before" : ""}:\n${clip(rootText, ROOT_CHARS)}`);
+  else if (options.rootUnread) parts.push("The thread's first message, usually what it's about, couldn't be read this time; don't take it to be one of the messages below.");
   if (kept.length)
     parts.push(
       `${options.resumed ? "New in the thread since your last answer" : "Messages in the thread"}${older ? ` (the latest${left > 0 ? `; ${left} older one${left === 1 ? "" : "s"} left out` : ""}; earlier ones aren't shown)` : ""}:\n${kept.join("\n\n")}`,
