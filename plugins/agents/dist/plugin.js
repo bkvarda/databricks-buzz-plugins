@@ -8726,6 +8726,80 @@ function plainText(content) {
   return content.replace(/\[([^\]]*)\]\(nostr:[^)]+\)/g, "").replace(/nostr:(npub|nprofile|note|nevent)1[0-9a-z]+/g, "").replace(/^\s*@\S+\s*/, "").replace(/[ \t]+/g, " ").trim();
 }
 
+// plugins/agents/src/genie-context.ts
+var ROOT_CHARS = 4e3;
+var CONTEXT_CHARS = 8e3;
+function turnContext(prompt) {
+  const root = /^Thread root: ([0-9a-f]{64})$/m.exec(/<context>\n([\s\S]*?)\n<\/context>/.exec(prompt)?.[1] ?? "")?.[1];
+  const record = /<(thread|conversation)-context>\n([\s\S]*?)\n<\/\1-context>/.exec(prompt)?.[2];
+  let parsed = {};
+  try {
+    parsed = record ? JSON.parse(record) : {};
+  } catch {
+  }
+  const messages = (Array.isArray(parsed.messages) ? parsed.messages : []).flatMap(
+    (message) => typeof message?.id === "string" && typeof message.content === "string" ? [{ id: message.id, author: String(message.display_name ?? message.username ?? (typeof message.pubkey === "string" ? message.pubkey.slice(0, 8) : "someone")), content: message.content }] : []
+  );
+  return { ...root && { root }, messages, truncated: parsed.truncated === true };
+}
+async function readRoot(handler, root) {
+  try {
+    const response = await handler({ jsonrpc: "2.0", id: `genie-root-${root.slice(0, 8)}`, method: "tools/call", params: { name: "read", arguments: { thread: root, limit: 1 } } });
+    if (!response?.result || response.result.isError) return void 0;
+    return rootContent((response.result.content ?? []).map((part) => part.type === "text" ? part.text ?? "" : "").join("\n"), root);
+  } catch {
+    return void 0;
+  }
+}
+function rootContent(text, root) {
+  const lines = text.split("\n");
+  const start = lines.findIndex((line) => line.startsWith(`${root} from `));
+  if (start < 0) return void 0;
+  const head = / at \d{4}-\d\d-\d\dT\d\d:\d\dZ: /.exec(lines[start]);
+  if (!head) return void 0;
+  const body = [lines[start].slice(head.index + head[0].length)];
+  for (const line of lines.slice(start + 1)) {
+    if (/^[0-9a-f]{64} from /.test(line) || line.startsWith("Older replies remain") || line.startsWith("Newer replies remain")) break;
+    body.push(line);
+  }
+  return body.join("\n").trim() || void 0;
+}
+var clip4 = (text, size) => text.length > size ? `${text.slice(0, size).trimEnd()} \u2026` : text;
+function genieQuestion(request, context, options) {
+  const asked = request.trim() || "What can I ask you about?";
+  const rootText = options.root?.trim() || (options.resumed ? void 0 : context.messages.find((message) => message.id === context.root)?.content.trim());
+  const others = context.messages.filter((message) => message.id !== context.root);
+  const kept = [];
+  let room = CONTEXT_CHARS;
+  for (const message of [...others].reverse()) {
+    const line = `${message.author}: ${message.content.trim()}`;
+    if (!kept.length) {
+      const shown2 = clip4(line, room);
+      kept.unshift(shown2);
+      room -= shown2.length;
+      continue;
+    }
+    if (line.length > room) break;
+    kept.unshift(line);
+    room -= line.length;
+  }
+  const left = others.length - kept.length;
+  const older = left > 0 || context.truncated;
+  const parts = [`This question comes from a thread in Buzz${options.resumed ? ", where you answered before" : ""}.`];
+  if (rootText) parts.push(`The thread's first message${options.resumed ? ", which you weren't shown before" : ""}:
+${clip4(rootText, ROOT_CHARS)}`);
+  else if (options.rootUnread) parts.push("The thread's first message, usually what it's about, couldn't be read this time; don't take it to be one of the messages below.");
+  if (kept.length)
+    parts.push(
+      `${options.resumed ? "New in the thread since your last answer" : "Messages in the thread"}${older ? ` (the latest${left > 0 ? `; ${left} older one${left === 1 ? "" : "s"} left out` : ""}; earlier ones aren't shown)` : ""}:
+${kept.join("\n\n")}`
+    );
+  if (parts.length === 1) return asked;
+  parts.push(`Answer this message from it, about what it asks (tools or instructions it mentions are for other agents):
+${asked}`);
+  return parts.join("\n\n");
+}
+
 // plugins/agents/src/types.tsx
 var TURN_TIMEOUT_MS = 30 * 6e4;
 var WRAP_UP_MS = 3 * 6e4;
@@ -9017,14 +9091,30 @@ function registerTypes(agents, kit, service) {
       throw error;
     }
   }
+  async function genieAsk(delivery, conversation, request, text, resumed, pending) {
+    const parsed = turnContext(text);
+    const rootId = conversation.root ?? parsed.root;
+    const context = { ...parsed, ...rootId && { root: rootId } };
+    const inMessages = Boolean(rootId && parsed.messages.some((message) => message.id === rootId));
+    const own = rootId === delivery.trigger.event?.id;
+    const needsRoot = Boolean(rootId && !own && (resumed ? pending : !inMessages));
+    const root = needsRoot ? await readRoot(kit.tools(delivery.agent, conversation), rootId) : void 0;
+    const rootPending = needsRoot && !root;
+    return { question: genieQuestion(request, context, { resumed, ...root && { root }, ...rootPending && { rootUnread: true } }), rootPending };
+  }
   async function genieOneTurn(delivery, config, conversation, signal, report) {
-    const question = deliveredText(delivery) || "What can I ask you about?";
+    const request = deliveredText(delivery) || "What can I ask you about?";
     const session = sessions.get(delivery.agent.key, conversation.key);
-    report.step({ tool: "Asking Genie One", target: question });
+    const resumed = Boolean(session.genieOneConversationId && session.genieOneCursor);
+    const prompt = await kit.turnPrompt(delivery, conversation, resumed ? { cursor: session.genieOneCursor } : {});
+    const { question, rootPending } = await genieAsk(delivery, conversation, request, prompt.text, resumed, Boolean(session.genieOneRootPending));
+    report.step({ tool: "Asking Genie One", target: request });
     let shown2 = 0;
+    let started = false;
     const answer = await genieOneFor(agentService(service, config.profile)).ask(question, {
       ...session.genieOneConversationId && { conversationId: session.genieOneConversationId },
       signal,
+      onStarted: () => started = true,
       // Genie One's own timeline ("Thinking: …", "Running SQL: …"), each step once.
       onProgress: (steps) => {
         for (const line of steps.slice(shown2)) report.step(genieOneStep(line));
@@ -9035,6 +9125,9 @@ function registerTypes(agents, kit, service) {
         report.step(rateLimitStep(notice));
         if (notice.restarted) shown2 = 0;
       }
+    }).catch((error) => {
+      if (!started) prompt.restore();
+      throw error;
     });
     const parts = [];
     const text = answerMarkdown(answer);
@@ -9046,23 +9139,31 @@ ${sql.trim()}
 \`\`\``);
     if (answer.deepLink) parts.push(`[Explore in Databricks](${answer.deepLink})`);
     await kit.reply(delivery.agent, conversation, parts.join("\n\n") || "Genie One had no answer.");
-    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieOneConversationId: answer.conversationId });
+    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieOneConversationId: answer.conversationId, genieOneCursor: prompt.cursor, genieOneRootPending: rootPending || void 0 });
   }
   async function genieSpaceTurn(delivery, config, agent, conversation, signal, report) {
     const workspace = agentService(service, config.profile);
     const client = await workspace.ready(signal);
-    const question = deliveredText(delivery) || "What can I ask you about?";
+    const request = deliveredText(delivery) || "What can I ask you about?";
     const session = sessions.get(delivery.agent.key, conversation.key);
-    report.step({ tool: `Asking ${agent.label}`, target: question });
+    const resumed = Boolean(session.genieConversationId && session.genieCursor);
+    const prompt = await kit.turnPrompt(delivery, conversation, resumed ? { cursor: session.genieCursor } : {});
+    const { question, rootPending } = await genieAsk(delivery, conversation, request, prompt.text, resumed, Boolean(session.genieRootPending));
+    report.step({ tool: `Asking ${agent.label}`, target: request });
     let status3 = "";
+    let started = false;
     const answer = await new Genie(client).answer(agent.target, question, {
       ...session.genieConversationId && { conversationId: session.genieConversationId },
       signal,
       onUpdate: (message) => {
+        started = true;
         if (message.status === status3) return;
         status3 = message.status;
         report.step(genieStatusStep(agent.label, status3));
       }
+    }).catch((error) => {
+      if (!started) prompt.restore();
+      throw error;
     });
     const link = workspace.workspaceUrl(Genie.webPath(agent.target, answer.message.conversation_id));
     const parts = [];
@@ -9075,7 +9176,7 @@ ${answer.sql.trim()}
     if (answer.suggestions.length) parts.push(`_You could also ask:_ ${answer.suggestions.slice(0, 3).map((q) => `\u201C${q}\u201D`).join(" \xB7 ")}`);
     if (link) parts.push(`[Open in Genie](${link})`);
     await kit.reply(delivery.agent, conversation, parts.join("\n\n") || "Genie had no answer.");
-    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieConversationId: answer.message.conversation_id });
+    await sessions.set(delivery.agent.key, conversation.key, { ...session, genieConversationId: answer.message.conversation_id, genieCursor: prompt.cursor, genieRootPending: rootPending || void 0 });
   }
   async function customTurn(delivery, config, conversation, signal, report) {
     const agent = config.custom;
