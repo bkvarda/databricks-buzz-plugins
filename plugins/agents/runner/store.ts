@@ -38,9 +38,24 @@ export const paths = {
 
 export type Availability = "always" | "sleep";
 
+/**
+ * Whose requests an agent takes besides its owner's (the requester gate, off
+ * unless set): a post from a trusted app (a hub app's key) that names
+ * someone else as its requester (a `requester` tag with their pubkey) runs as
+ * that teammate's turn, with only `tools` (tool choice IDs; by default the
+ * app MCP servers, such as the hub's own) and no shell or files.
+ */
+export type TrustRule = Readonly<{ app: string; as: "teammate"; tools?: readonly string[] }>;
+
 export type RunnerConfig = Readonly<{
-  /** The community relay, `wss://…`. */
+  /** The community relay, `wss://…`: the URL it signs agents in under. */
   relay: string;
+  /** Where requests go when that's another address (a relay on Databricks Apps whose clients use a tunnel's URL). */
+  relayEndpoint?: string;
+  /** "databricks": the relay is behind the Databricks Apps proxy, so requests carry the Sandbox's Databricks token. Unset: when the endpoint is a Databricks App. */
+  relayAuth?: "databricks" | "nostr";
+  /** The requester gate: unset or empty, only the owner (and what they attested) is answered, as before. */
+  trust?: readonly TrustRule[];
   /** The owner's pubkey (hex): only their mentions, or ones they attested, are answered. */
   owner: string;
   /** The owner's NIP-OA attestation tag, attached to everything the agent signs. */

@@ -2,6 +2,14 @@
 // (src/buzz-mcp/node.ts in buzz-app): every request is NIP-98 signed by the
 // agent and carries the owner's NIP-OA attestation in `x-auth-tag`, which is
 // how the relay admits an agent key. Mentions arrive by polling `/query`.
+//
+// A relay behind the Databricks Apps proxy (a Buzz relay hosted as a
+// Databricks App) needs Databricks sign-in on every request: the proxy owns
+// `Authorization`, so the request carries a Databricks bearer token there
+// and the NIP-98 event in `X-Buzz-Authorization`, which the app's front moves
+// back for the relay. The relay may sign in clients under another URL than
+// the app's (a laptop tunnel's, `ws://127.0.0.1:3737`): NIP-98 names the
+// relay's own URL, and requests go to `endpoint`.
 import { createHash, randomUUID } from "node:crypto";
 import { type EventTemplate, finalizeEvent, type NostrEvent } from "nostr-tools/pure";
 
@@ -23,8 +31,32 @@ function reasonOf(text: string): string {
   }
 }
 
+/** How requests reach the relay. */
+export type RelayRoute = Readonly<{
+  /** Where requests go, when that isn't the relay's own URL (a Databricks App behind a tunnel URL). */
+  endpoint?: string;
+  /** A Databricks bearer token for a relay behind the Databricks Apps proxy; NIP-98 then goes in X-Buzz-Authorization. */
+  bearer?: () => string | Promise<string>;
+}>;
+
+/** Whether a relay URL is a Databricks App, whose proxy wants Databricks sign-in. */
+export const isDatabricksApp = (url: string) => {
+  try {
+    return /\.databricksapps\.com$/i.test(new URL(url.replace(/^ws/, "http")).hostname);
+  } catch {
+    return false;
+  }
+};
+
+/** Whether requests carry a Databricks token: set by `relayAuth`, else when requests go to a Databricks App. */
+export const usesDatabricksAuth = (config: Readonly<{ relay: string; relayEndpoint?: string; relayAuth?: "databricks" | "nostr" }>) =>
+  config.relayAuth ? config.relayAuth === "databricks" : isDatabricksApp(config.relayEndpoint ?? config.relay);
+
 export class HttpRelay {
+  /** The relay's own URL, as NIP-98 names it. */
   readonly base: string;
+  /** Where requests are sent. */
+  readonly target: string;
   /** True once a request has gone through; false after one fails. */
   ready = false;
   private watching = new Set<ReturnType<typeof setTimeout>>();
@@ -35,8 +67,16 @@ export class HttpRelay {
     private readonly secretKey: Uint8Array,
     private readonly authTag: readonly string[],
     private readonly log: (line: string) => void,
+    private readonly route: RelayRoute = {},
   ) {
     this.base = url.replace(/^ws/, "http").replace(/\/+$/, "");
+    this.target = (route.endpoint ?? url).replace(/^ws/, "http").replace(/\/+$/, "");
+  }
+
+  /** Headers for a request to the relay: Databricks sign-in for an app's proxy, then the NIP-98 header. */
+  async headers(nip98: string): Promise<Record<string, string>> {
+    if (!this.route.bearer) return { authorization: nip98 };
+    return { authorization: `Bearer ${await this.route.bearer()}`, "x-buzz-authorization": nip98 };
   }
 
   sign(template: EventTemplate): NostrEvent {
@@ -46,14 +86,16 @@ export class HttpRelay {
   private async post(path: string, body: string): Promise<unknown> {
     const url = `${this.base}${path}`;
     const auth = this.sign({ kind: 27235, created_at: Math.floor(Date.now() / 1000), content: "", tags: [["u", url], ["method", "POST"], ["payload", sha256(body)], ["nonce", randomUUID()]] });
-    const response = await fetch(url, {
+    const response = await fetch(`${this.target}${path}`, {
       method: "POST",
       headers: {
-        authorization: `Nostr ${Buffer.from(JSON.stringify(auth)).toString("base64")}`,
+        ...(await this.headers(`Nostr ${Buffer.from(JSON.stringify(auth)).toString("base64")}`)),
         "content-type": "application/json",
         "x-auth-tag": JSON.stringify(this.authTag),
       },
       body,
+      // The Apps proxy sends a request it won't let through to its sign-in page: that's a failure, not the page.
+      redirect: "manual",
       signal: AbortSignal.timeout(20_000),
     });
     const text = await response.text();
@@ -61,7 +103,9 @@ export class HttpRelay {
       this.ready = false;
       // A refusal of this one event can come with an error status: "invalid:" or "pow:", or a bad request or one too large.
       // Anything about the agent (not a member, blocked, not signed in), a timeout, a rate limit or a server error isn't: it's retried in order.
-      const reason = reasonOf(text);
+      // It refuses a sign-in it won't take with a redirect, or (to a client that isn't a browser) a bare 401 with no reason.
+      const refusedSignIn = (response.status >= 300 && response.status < 400) || (response.status === 401 && !!this.route.bearer && !reasonOf(text));
+      const reason = refusedSignIn ? `auth-required: ${this.route.bearer ? "the relay's Databricks App didn't take this Databricks sign-in" : "the relay wants a sign-in this agent doesn't have"}` : reasonOf(text);
       const status = response.status;
       const refused = /^(invalid|pow):/.test(reason) || ((status === 400 || status === 413) && !SYSTEMIC.test(reason));
       throw Object.assign(new Error(`${status} ${(reason || text).slice(0, 300)}`.trim()), { status, reason, ...(refused && { refused: true }) });

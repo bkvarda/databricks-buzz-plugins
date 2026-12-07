@@ -12,13 +12,17 @@ import { GenieOne } from "../../genie/src/genie-one";
 import type { LocalTool } from "./loop";
 
 export type ToolChoice = Readonly<{
-  /** "genie-one", "genie:<space id>", or an McpServer ID. */
+  /** "genie-one", "genie:<space id>", an McpServer ID, or "app:<name>" for a Databricks App's MCP server. */
   id: string;
-  kind: "genie-one" | "genie" | McpServerKind;
+  /** "app": an MCP server a Databricks App serves (a hub app's /mcp), called with the same Databricks sign-in. */
+  kind: "genie-one" | "genie" | McpServerKind | "app";
   label: string;
-  /** MCP servers: the path on the workspace host. */
+  /** MCP servers: the path on the workspace host; an app's: its https URL, where `{agent}` stands for the agent's pubkey. */
   path?: string;
 }>;
+
+/** An app MCP server's URL for one agent: `{agent}` becomes its pubkey (e.g. a hub's `?as_agent={agent}`). */
+export const appServerUrl = (path: string, agent: string | undefined) => path.replace(/\{agent\}/g, encodeURIComponent(agent ?? ""));
 
 export const GENIE_ONE_CHOICE: ToolChoice = { id: "genie-one", kind: "genie-one", label: "Genie One" };
 
@@ -31,6 +35,8 @@ export function normalizeChoices(value: unknown): ToolChoice[] {
     const choice = item as Partial<ToolChoice>;
     if (typeof choice?.id !== "string" || typeof choice.label !== "string" || typeof choice.kind !== "string") return [];
     if (["service", "connection", "functions"].includes(choice.kind) && !(typeof choice.path === "string" && choice.path.startsWith("/"))) return [];
+    // An app's server is an https URL of its own (never a workspace path, and never plain http).
+    if (choice.kind === "app" && !(typeof choice.path === "string" && /^https:\/\/[^/?#\s]+\//.test(choice.path))) return [];
     return [{ id: choice.id, kind: choice.kind as ToolChoice["kind"], label: choice.label, ...(choice.path && { path: choice.path }) }];
   });
 }
@@ -145,6 +151,8 @@ export async function mcpLocalTools(
   service: DatabricksService,
   choices: readonly ToolChoice[],
   signal: AbortSignal,
+  /** The calling agent, for app servers that take it (`{agent}` in their URL). */
+  agent?: string,
 ): Promise<{ tools: LocalTool[]; problems: string[]; failures: ToolFailure[] }> {
   const servers = choices.filter((choice) => choice.path);
   if (!servers.length) return { tools: [], problems: [], failures: [] };
@@ -155,7 +163,8 @@ export async function mcpLocalTools(
   const lists = await Promise.all(
     servers.map(async (server) => {
       const query: Record<string, string> = server.path!.startsWith("/ai-gateway/") && workspaceId ? { o: workspaceId } : {};
-      const mcp = new McpClient(client, server.path!, query);
+      // An app's server takes the workspace's Databricks sign-in at its own URL (the client sends absolute URLs as is).
+      const mcp = new McpClient(client, server.kind === "app" ? appServerUrl(server.path!, agent) : server.path!, query);
       try {
         const tools = await mcp.listTools(withTimeout(signal, 30_000));
         return { server, mcp, tools };
