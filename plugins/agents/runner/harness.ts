@@ -22,6 +22,8 @@ export type LocalTurn = Readonly<{
   pidFile: string;
   /** The agent's Databricks tools, served to the harness by this runner's bridge. */
   tools?: BridgeConfig;
+  /** A teammate's turn: only the bridge's tools (see harnessCommand). */
+  teammate?: boolean;
   onStep?(tool: string, target?: string): void;
   /** Its thinking, and narration it wrote before its next step. */
   onThought?(text: string): void;
@@ -60,6 +62,7 @@ function once(turn: LocalTurn): Promise<{ text: string; session: string }> {
     session: sessionId ? { id: sessionId, resume: Boolean(turn.session) } : undefined,
     files,
     ...(tools && { tools }),
+    ...(turn.teammate && { teammate: true }),
   });
   mkdirSync(WORK_DIR, { recursive: true });
   return new Promise((resolve, reject) => {

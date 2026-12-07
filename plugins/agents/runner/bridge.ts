@@ -1,7 +1,8 @@
 // The runner's MCP bridge: `runner.mjs mcp <tools.json>` serves Claude Code,
 // Codex or Pi (over stdio MCP) the Databricks tools a Built-in agent gets from
 // the same choices: Genie One, Genie agents and the chosen MCP servers
-// (../src/capabilities.ts). It calls Databricks as the Sandbox's owner, with
+// (../src/capabilities.ts), including an app's (a hub app's /mcp, with
+// the Sandbox's Databricks token at the app's URL). It calls Databricks as the Sandbox's owner, with
 // the Sandbox's own credential. A server that didn't list its tools becomes
 // one tool that explains why, with the login link when the owner hasn't
 // logged in to it yet, so the harness can say so.
@@ -37,10 +38,10 @@ function explain(failure: ToolFailure): LocalTool {
 
 /** The tools for a bridge config, with names short enough for every harness and unique. */
 export async function bridgeTools(path: string, signal: AbortSignal): Promise<LocalTool[]> {
-  const config = JSON.parse(readFileSync(path, "utf8")) as { workspaceId?: string; tools?: unknown };
+  const config = JSON.parse(readFileSync(path, "utf8")) as { workspaceId?: string; tools?: unknown; agent?: unknown };
   const choices = normalizeChoices(config.tools);
   const service = sandboxService(config.workspaceId);
-  const listed = await mcpLocalTools(service, choices, signal);
+  const listed = await mcpLocalTools(service, choices, signal, typeof config.agent === "string" && /^[0-9a-f]{64}$/.test(config.agent) ? config.agent : undefined);
   const used = new Set<string>();
   return [...genieLocalTools(service, choices), ...listed.tools, ...listed.failures.map(explain)].map((tool) => {
     let name = tool.name.slice(0, BRIDGE_TOOL_NAME_MAX);

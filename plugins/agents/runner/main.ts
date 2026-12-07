@@ -24,16 +24,16 @@ import { generateSecretKey, getPublicKey, type NostrEvent, verifyEvent } from "n
 import { answerMarkdown, GenieOne } from "../../genie/src/genie-one";
 import { harnessLabel, RESULT_PROMPT, remoteNote } from "../src/remote";
 import { DEFAULT_OMNIGENT_AGENT, Omnigent, omnigentAgentLabel } from "../src/omnigent";
-import { CHAT_KINDS, channelKind, contextFilters, type Conversation, conversationOf, fromOwner, mentionsAgent, plainText, profileTemplate, replyTemplate, splitMessage, turnPrompt } from "./buzz";
+import { type Admission, admission, CHAT_KINDS, teammateTools, channelKind, contextFilters, type Conversation, conversationOf, mentionsAgent, plainText, profileTemplate, replyTemplate, splitMessage, turnPrompt } from "./buzz";
 import { genieOneStep, genieStatusStep, rateLimitStep } from "../src/activity";
 import { OUTSIDER_TEXT, OutsiderNotes } from "../src/outsider";
-import { toolLabels } from "../src/capabilities";
+import { type ToolChoice, toolLabels } from "../src/capabilities";
 import { Observer, RunnerActivity, type TurnActivity } from "./activity";
 import { bridgeTools, serveBridge } from "./bridge";
-import { sandboxService } from "./databricks";
+import { sandboxService, sandboxToken } from "./databricks";
 import { runLocalTurn } from "./harness";
 import { Typing } from "./typing";
-import { HttpRelay } from "./http";
+import { HttpRelay, usesDatabricksAuth } from "./http";
 import { ensureDirs, paths, readConfig, readJsonFile, readSecretKey, readState, type RunnerConfig, sandboxStartedAt, saveSecretKey, turnPidPath, writeJson, writeState } from "./store";
 import { gatewayMcpPath, McpClient, resultText } from "@dbx/core/api/mcp";
 import { BRIDGE_TAG, SLACK_TOOLS } from "../src/slack";
@@ -47,9 +47,15 @@ const SLACK_POLL_MS = 15_000;
 const slackPollMs = (conversations: number, failures: number) => Math.min(5 * 60_000, Math.max(SLACK_POLL_MS, conversations * 3_000) * 2 ** Math.min(failures, 4));
 
 /** The relay's own key (NIP-11 `self`), which signs channel metadata; undefined when it can't be read. */
-async function relayKey(url: string): Promise<string | undefined> {
+async function relayKey(relay: HttpRelay): Promise<string | undefined> {
   try {
-    const response = await fetch(url.replace(/^ws/, "http"), { headers: { accept: "application/nostr+json", "user-agent": "buzz-slack-bridge/1" }, signal: AbortSignal.timeout(10_000) });
+    // Through the app's proxy too, when the relay is a Databricks App (NIP-11 needs no NIP-98, so none is sent).
+    const { "x-buzz-authorization": _none, ...signIn } = await relay.headers("");
+    const response = await fetch(relay.target, {
+      headers: { accept: "application/nostr+json", "user-agent": "buzz-slack-bridge/1", ...(signIn.authorization?.startsWith("Bearer ") && signIn) },
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
     // Not `pubkey`: that's the admin's contact key.
     const info = (await response.json()) as { self?: unknown };
     const key = typeof info.self === "string" ? info.self : undefined;
@@ -98,7 +104,11 @@ function need<T>(value: T | undefined, what: string): T {
   return value;
 }
 
-const connect = (config: RunnerConfig, secret: Uint8Array) => new HttpRelay(config.relay, secret, config.authTag, log);
+const connect = (config: RunnerConfig, secret: Uint8Array) =>
+  new HttpRelay(config.relay, secret, config.authTag, log, {
+    ...(config.relayEndpoint && { endpoint: config.relayEndpoint }),
+    ...(usesDatabricksAuth(config) && { bearer: sandboxToken }),
+  });
 
 // ── Turns ──
 
@@ -119,11 +129,24 @@ const OMNIGENT_NOTE = [
   "</omnigent-session>",
 ].join("\n");
 
-function systemPrompt(config: RunnerConfig, pubkey: string): string {
+type Teammate = Extract<Admission, { as: "teammate" }>;
+
+/** Why an agent can't take a teammate's request at all, if it can't: it can't drop to the tools the rule allows. */
+function teammateRefusal(config: RunnerConfig, who: Teammate): string | undefined {
+  if (config.kind === "sandbox") return config.harness === "claude" ? undefined : `${harnessLabel(config.harness)} can't run without a shell, so this agent takes only its owner's requests.`;
+  if (config.kind === "genie") {
+    const id = config.genieSpace ? `genie:${config.genieSpace}` : "genie-one";
+    return who.tools?.includes(id) ? undefined : `${config.genieLabel ?? "Genie One"} answers with my owner's data access, which they haven't shared for teammates' requests.`;
+  }
+  return "An Omnigent agent works with everything its owner can use, so it takes only its owner's requests.";
+}
+
+function systemPrompt(config: RunnerConfig, pubkey: string, who?: Teammate): string {
+  const tools = config.kind === "sandbox" ? (config.tools ?? []) : [];
   return [
     `<identity>You are ${config.name} (pubkey ${pubkey}), an agent in Buzz, a chat app, owned by ${config.owner}.</identity>`,
     "People mention you in channels, threads and Solo chats; each mention is a turn. Messages in the conversation you haven't seen arrive with the mention, as JSON. Your final message is posted as your reply in that conversation: make it the answer itself, in Markdown, written for the people there, without saying that you're posting it.",
-    config.kind === "omnigent" ? OMNIGENT_NOTE : remoteNote(config.harness, "standard", config.kind === "sandbox" ? (config.tools ?? []) : []),
+    config.kind === "omnigent" ? OMNIGENT_NOTE : remoteNote(config.harness, "standard", who ? teammateTools(tools, who) : tools, who && { ...(who.requester && { requester: who.requester }) }),
     RESULT_PROMPT,
     config.instructions.trim() ? `<agent-instructions>\n${config.instructions.trim()}\n</agent-instructions>` : "",
   ]
@@ -144,8 +167,8 @@ async function names(relay: HttpRelay, pubkeys: string[]): Promise<Map<string, s
   return found;
 }
 
-/** The bridge config for a Sandbox agent's Databricks tools. */
-const toolsOf = (config: RunnerConfig) => ({ tools: config.tools ?? [], ...(config.workspaceId && { workspaceId: config.workspaceId }) });
+/** The bridge config for a Sandbox agent's Databricks tools (only `tools` of them, for a teammate's turn). */
+const toolsOf = (config: RunnerConfig, agent: string, tools: readonly ToolChoice[] = config.tools ?? []) => ({ tools, agent, ...(config.workspaceId && { workspaceId: config.workspaceId }) });
 
 async function genieAnswer(config: RunnerConfig, question: string, conversationId: string | undefined, signal: AbortSignal, activity?: TurnActivity): Promise<{ text: string; conversation: string }> {
   const service = sandboxService(config.workspaceId);
@@ -261,7 +284,7 @@ async function serveSlack(config: RunnerConfig, secret: Uint8Array) {
     owner: config.owner,
     // Read again each pass until it's known; private conversations wait for it.
     relayKey: async () => {
-      const key = await relayKey(config.relay);
+      const key = await relayKey(relay);
       if (!key && !keyMissing) log("couldn't read the relay's key: private conversations wait for it");
       keyMissing = !key;
       return key;
@@ -364,13 +387,15 @@ async function serve() {
     for (const part of splitMessage(text)) await relay.publish(replyTemplate({ conversation, content: part, authTag: config.authTag, ...(notify && { notify }) }));
   }
 
-  async function answer(event: NostrEvent, conversation: Conversation, signal: AbortSignal, activity: TurnActivity): Promise<string> {
-    const saved = state.sessions[conversation.key];
+  async function answer(event: NostrEvent, conversation: Conversation, signal: AbortSignal, activity: TurnActivity, who?: Teammate): Promise<string> {
+    // A teammate's turns keep a session of their own, so neither side resumes what the other's turns saw.
+    const sessionKey = who ? `${conversation.key}#teammate:${who.requester ?? "unknown"}` : conversation.key;
+    const saved = state.sessions[sessionKey];
     if (config.kind === "genie") {
       const tag = config.genieSpace ? `genie:${config.genieSpace}` : "genie-one";
       const continued = saved?.harness === tag ? saved.id : undefined;
       const result = await genieAnswer(config, plainText(event.content) || "What can I ask you about?", continued, signal, activity);
-      state.sessions[conversation.key] = { harness: tag, id: result.conversation, at: event.created_at };
+      state.sessions[sessionKey] = { harness: tag, id: result.conversation, at: event.created_at };
       return result.text;
     }
     const tag = config.kind === "omnigent" ? `omnigent:${omnigentAgentOf(config)}` : config.harness;
@@ -384,7 +409,8 @@ async function serve() {
     const context = unseen.slice(-12);
     const prompt = turnPrompt({ event, conversation, agent: pubkey, context, total: unseen.length, names: await names(relay, [...new Set([event.pubkey, ...context.map((e) => e.pubkey)])]), scope: config.scope });
     // Tests run the runner against a local relay without a harness.
-    if (process.env.BUZZ_RUNNER_ECHO === "1") return `echo: ${plainText(event.content)} | ${conversation.key} | context ${context.length} | ${prompt.length} chars`;
+    if (process.env.BUZZ_RUNNER_ECHO === "1")
+      return `echo: ${plainText(event.content)} | ${conversation.key} | context ${context.length} | ${prompt.length} chars${who ? ` | teammate ${who.requester ?? "unknown"} | tools ${teammateTools(config.tools ?? [], who).map((tool) => tool.id).join(",") || "none"}` : ""}`;
     if (config.kind === "omnigent") {
       const marker = omnigentTurnPath(conversation.key);
       writeFileSync(marker, session?.id ?? "");
@@ -400,44 +426,46 @@ async function serve() {
           signal: AbortSignal.any([signal, stop.signal]),
           activity,
           onSession: (id) => {
-            state.sessions[conversation.key] = { harness: tag, id, at: session?.at ?? 0 };
+            state.sessions[sessionKey] = { harness: tag, id, at: session?.at ?? 0 };
             writeFileSync(marker, id);
             save();
           },
         });
-        state.sessions[conversation.key] = { harness: tag, id: result.session, at: event.created_at };
+        state.sessions[sessionKey] = { harness: tag, id: result.session, at: event.created_at };
         return result.text;
       } finally {
         clearInterval(watch);
         rmSync(marker, { force: true });
       }
     }
+    const tools = who ? teammateTools(config.tools ?? [], who) : (config.tools ?? []);
     const result = await runLocalTurn({
       harness: config.harness,
       model: config.model,
-      // A hosted agent runs unattended: always each harness's guarded mode.
+      // A hosted agent runs unattended: always each harness's guarded mode (a teammate's turn: no shell or files).
       permissions: "standard",
+      ...(who && { teammate: true }),
       ...(session && { session: { id: session.id } }),
       prompt,
-      system: systemPrompt(config, pubkey),
+      system: systemPrompt(config, pubkey, who),
       signal,
       pidFile: turnPidPath(conversation.key),
-      ...(config.tools?.length && { tools: toolsOf(config) }),
+      ...(tools.length && { tools: toolsOf(config, pubkey, tools) }),
       onStep: (tool, target) => {
         log(`  ${tool}${target ? ` · ${target}` : ""}`);
         activity.tool(tool, target);
       },
       onThought: (text) => activity.thought(text),
       onSession: (id) => {
-        state.sessions[conversation.key] = { harness: config.harness, id, at: session?.at ?? 0 };
+        state.sessions[sessionKey] = { harness: config.harness, id, at: session?.at ?? 0 };
         save();
       },
     });
-    state.sessions[conversation.key] = { harness: config.harness, id: result.session, at: event.created_at };
+    state.sessions[sessionKey] = { harness: config.harness, id: result.session, at: event.created_at };
     return result.text;
   }
 
-  async function turn(event: NostrEvent, conversation: Conversation) {
+  async function turn(event: NostrEvent, conversation: Conversation, who?: Teammate) {
     const stopped = `${turnPidPath(conversation.key)}.stopped`;
     rmSync(stopped, { force: true });
     active++;
@@ -448,7 +476,7 @@ async function serve() {
     const stopTyping = typing.start(conversation, event);
     let outcome: "done" | "stopped" | "error" = "done";
     try {
-      const text = await answer(event, conversation, AbortSignal.timeout(TURN_TIMEOUT_MS), activity);
+      const text = await answer(event, conversation, AbortSignal.timeout(TURN_TIMEOUT_MS), activity, who);
       await post(conversation, text);
       log(`replied in ${conversation.key}`);
     } catch (error) {
@@ -477,19 +505,29 @@ async function serve() {
   function onEvent(event: NostrEvent) {
     if (handled.has(event.id) || !verifyEvent(event) || !mentionsAgent(event, pubkey)) return;
     handled.add(event.id);
-    if (!fromOwner(event, config.owner)) {
+    // The requester gate first (off without trust rules), then Buzz's owner rule.
+    const admitted = admission(event, config.owner, config.trust);
+    if (admitted.as === "outsider") {
       log(`ignored ${event.id.slice(0, 8)}: not from the owner`);
       // Say so once instead of going silent; nothing else runs.
       void tellOutsider(event).catch((error: Error) => log(`couldn't tell ${event.pubkey.slice(0, 8)} that only the owner's requests are taken: ${error.message}`));
       return;
     }
+    const who = admitted.as === "teammate" ? admitted : undefined;
+    const refused = who && teammateRefusal(config, who);
+    if (who) log(`mention ${event.id.slice(0, 8)} is ${who.requester?.slice(0, 8) ?? "an unnamed requester"}'s, through ${who.app.slice(0, 8)}: a teammate's turn${refused ? " this agent can't take" : ""}`);
     // Routed in arrival order (a Solo chat or DM is one conversation), then one turn at a time per conversation.
     routing = routing.then(async () => {
       const channel = event.tags.find((t) => t[0] === "h")?.[1];
       if (!channel) return;
       const conversation = conversationOf(event, config.scope, await kindOf(channel).catch(() => ({ solo: false })));
       if (!conversation) return;
-      const next = (queues.get(conversation.key) ?? Promise.resolve()).then(() => turn(event, conversation));
+      if (refused) {
+        // Said in the conversation, with the owner tagged; nothing runs.
+        await post(conversation, `I can't take this request here: ${refused}`, config.owner).catch((error: Error) => log(`couldn't say why: ${error.message}`));
+        return;
+      }
+      const next = (queues.get(conversation.key) ?? Promise.resolve()).then(() => turn(event, conversation, who));
       queues.set(conversation.key, next.catch(() => {}));
     });
   }
@@ -648,7 +686,7 @@ async function main() {
         system: systemPrompt(config, "diagnostic"),
         signal: AbortSignal.timeout(TURN_TIMEOUT_MS),
         pidFile: turnPidPath("ask"),
-        ...(config.tools?.length && { tools: toolsOf(config) }),
+        ...(config.tools?.length && { tools: toolsOf(config, "") }),
         onStep: (tool, target) => console.error(`step: ${tool}${target ? ` · ${target}` : ""}`),
       });
       return console.log(result.text);

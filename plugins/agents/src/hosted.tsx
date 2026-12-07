@@ -18,7 +18,7 @@ import type { DatabricksClient } from "@dbx/core/client";
 import { React } from "@dbx/core/react";
 import { type DatabricksService, describeError, useAsync, useConnection } from "@dbx/core/service";
 import { Button, DbxRoot, databricksIcon, Field, Notice, Spinner, Stack, Text } from "@dbx/core/ui/components";
-import type { RunnerConfig } from "../runner/store";
+import type { RunnerConfig, TrustRule } from "../runner/store";
 import { uploadRunner } from "./runner-upload";
 import { type ActivityLine, type ActivityTurn, turnsFromLines } from "./activity";
 import { type ActivityTabProps, ActivityView } from "./activity-ui";
@@ -31,6 +31,7 @@ import { SlackConversationsField } from "./slack-ui";
 import { DEFAULT_OMNIGENT_AGENT, Omnigent, omnigentAgentLabel } from "./omnigent";
 import { normalizeSkills, resolveSkills, type SkillsChoice, skillCatalogFor } from "./skills";
 import { installSkills } from "./skills-sandbox";
+import { type AgentPreset, fromPreset, loadPresets, presetsPath } from "./presets";
 import { cachedList, genieSpaces, ModelField, NeedsConnection, SinglePicker, SkillsField, ToolsField, useAgentService, WorkspaceField } from "./ui";
 
 export const HOSTED_TYPE_ID = "databricks-hosted";
@@ -69,6 +70,12 @@ export type HostedConfig = {
   availability: Availability;
   scope: "thread" | "channel";
   instructions: string;
+  /** Where the runner sends requests when the community's URL is a tunnel's (a relay on Databricks Apps); set by a preset. */
+  relayEndpoint?: string;
+  /** "nostr": never send the Databricks token, even to a relay on Databricks Apps (unset: only a Databricks App gets it); set by a preset. */
+  relayAuth?: "nostr";
+  /** The requester gate's trust rules (runner/store.ts TrustRule); set by a preset. Unset: only the owner's requests. */
+  trust?: TrustRule[];
 };
 
 const HARNESS_CHOICES = HARNESSES.filter((harness): harness is (typeof HARNESSES)[number] & { id: RemoteHarness } => harness.id !== "builtin");
@@ -99,7 +106,33 @@ export function normalizeHosted(value: unknown): HostedConfig {
     ...(genie && { genie }),
     ...(omnigent && { omnigent }),
     ...(kind === "slack" && { slack: { conversations: normalizeConversations(config.slack?.conversations) } }),
+    ...(endpointOf(config.relayEndpoint) && { relayEndpoint: endpointOf(config.relayEndpoint)! }),
+    ...(config.relayAuth === "nostr" && { relayAuth: "nostr" as const }),
+    ...(kind !== "slack" && normalizeTrust(config.trust).length && { trust: normalizeTrust(config.trust) }),
   };
+}
+
+/** A relay endpoint: an https origin (a Databricks App), nothing else. */
+function endpointOf(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.pathname === "/" && !url.search && !url.hash && !url.username ? url.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Trust rules: a 64-hex app key each, as a teammate, with its tool IDs if it names any. */
+export function normalizeTrust(value: unknown): TrustRule[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  return value.flatMap((item: Partial<TrustRule>) => {
+    if (!item || typeof item.app !== "string" || !/^[0-9a-f]{64}$/.test(item.app) || item.as !== "teammate" || seen.has(item.app)) return [];
+    seen.add(item.app);
+    const tools = Array.isArray(item.tools) ? item.tools.filter((tool): tool is string => typeof tool === "string" && tool.length > 0 && tool.length <= 200) : undefined;
+    return [{ app: item.app, as: "teammate" as const, ...(tools && { tools }) }];
+  });
 }
 
 const SLACK_KINDS: readonly SlackKind[] = ["public", "private", "im", "mpim"];
@@ -186,6 +219,9 @@ export function runnerConfigOf(record: HostedRecord, host?: string, workspaceId?
     ...(workspaceId && { workspaceId }),
     ...(config.kind === "sandbox" && config.tools.length && { tools: config.tools }),
     ...(config.kind === "slack" && { slack: { conversations: config.slack?.conversations ?? [] } }),
+    ...(config.relayEndpoint && { relayEndpoint: config.relayEndpoint }),
+    ...(config.relayAuth && { relayAuth: config.relayAuth }),
+    ...(config.trust?.length && { trust: config.trust }),
   };
 }
 
@@ -628,6 +664,38 @@ function OmnigentField(props: { service: DatabricksService; value?: { agent: str
   );
 }
 
+/**
+ * "Start from": the organization's presets in this workspace (src/presets.ts),
+ * shown only when there are some. Picking one replaces the settings below.
+ */
+function PresetField(props: { service: DatabricksService; workspace: DatabricksService; config: HostedConfig; onChange(config: HostedConfig): void; disabled?: boolean }) {
+  const { workspace } = props;
+  const status = useConnection(workspace).status;
+  const path = presetsPath(props.service);
+  const presets = useAsync(() => cachedList(workspace, `presets:${path}`, async () => loadPresets(await workspace.ready(), path)), [workspace, status, path]);
+  const [picked, setPicked] = React.useState<AgentPreset | undefined>();
+  if (status !== "connected" || (!presets.loading && !presets.error && !presets.data?.length)) return null;
+  return (
+    <SinglePicker
+      label="Start from"
+      hint={picked?.description ?? `Presets your organization published in this workspace (${path}). Picking one fills in the settings below; name the agent above.`}
+      {...(picked && { value: picked.id })}
+      placeholder="Blank"
+      search={false}
+      loading={presets.loading ? "Loading presets…" : false}
+      {...(presets.error && { error: `Couldn't read presets: ${describeError(presets.error)}` })}
+      options={(presets.data ?? []).map((preset) => ({ id: preset.id, label: preset.name, group: "Presets", ...(preset.description && { detail: preset.description }) }))}
+      {...(props.disabled !== undefined && { disabled: props.disabled })}
+      onChange={(option) => {
+        const preset = presets.data?.find((candidate) => candidate.id === option.id);
+        if (!preset) return;
+        setPicked(preset);
+        props.onChange(fromPreset(preset, props.config));
+      }}
+    />
+  );
+}
+
 export function HostedForm(props: FormProps & { service: DatabricksService; locked?: boolean }) {
   const { config, onChange } = props;
   const workspace = useAgentService(props.service, config.profile);
@@ -646,6 +714,7 @@ export function HostedForm(props: FormProps & { service: DatabricksService; lock
           </Text>
         )}
         {available.data === false && <Notice tone="warning">Databricks Sandbox isn't on in this workspace, and this agent runs in one. An admin can turn on the Sandbox preview.</Notice>}
+        {!props.locked && <PresetField service={props.service} workspace={workspace} config={config} onChange={onChange} {...disabled} />}
         {!props.locked && (
           <SinglePicker
             label="Type"
@@ -743,9 +812,17 @@ export function HostedForm(props: FormProps & { service: DatabricksService; lock
             )}
           </>
         )}
+        {config.relayEndpoint && (
+          <Text tone="subtle" size="sm">
+            Reaches the community through {config.relayEndpoint}, signed in to Databricks as you.
+          </Text>
+        )}
         {!props.locked && config.kind !== "slack" && (
           <Text tone="tertiary" size="xs">
-            Only your own messages reach it. Its Sandbox belongs to you in Databricks; removing the agent deletes it.
+            {config.trust?.length
+              ? `Your own messages reach it, and requests an app you trust passes on for a teammate (${config.trust.length === 1 ? "1 app" : `${config.trust.length} apps`}): those run without a shell or your personal tools.`
+              : "Only your own messages reach it."}{" "}
+            Its Sandbox belongs to you in Databricks; removing the agent deletes it.
           </Text>
         )}
       </Stack>

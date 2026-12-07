@@ -127,10 +127,17 @@ export function harnessCommand(
     files: RunFiles;
     /** The runner bundle's path in the Sandbox, when the agent has Databricks tools. */
     tools?: Readonly<{ runner: string }>;
+    /**
+     * A teammate's turn (the runner's requester gate): only the bridge's tools,
+     * no shell, files or web, since the Sandbox is signed in as the owner.
+     * Claude Code only; the other harnesses can't be held to that.
+     */
+    teammate?: boolean;
   }>,
 ): string {
   const { model, files, session, tools } = input;
-  const full = input.permissions === "full";
+  if (input.teammate && input.harness !== "claude") throw new Error(`${harnessLabel(input.harness)} can't take a teammate's request: only Claude Code can run without a shell.`);
+  const full = input.permissions === "full" && !input.teammate;
   const bridge = tools ? bridgeCommand(tools.runner, files.tools) : undefined;
   switch (input.harness) {
     case "claude": {
@@ -139,9 +146,10 @@ export function harnessCommand(
         // A Genie answer can take minutes; the bridge lists every server before it answers.
         ...(bridge ? ["MCP_TIMEOUT=120000", "MCP_TOOL_TIMEOUT=600000"] : []),
         "claude", "-p", "--model", shellQuote(model), "--output-format", "stream-json", "--verbose",
-        "--permission-mode", full ? "bypassPermissions" : "auto",
+        // A teammate's turn: no built-in tools at all, and anything not allowed below is refused, not asked.
+        ...(input.teammate ? ["--tools", '""', "--permission-mode", "dontAsk"] : ["--permission-mode", full ? "bypassPermissions" : "auto"]),
         // The owner chose these tools, so Standard doesn't second-guess them.
-        ...(bridge ? ["--mcp-config", shellQuote(files.mcp), "--strict-mcp-config", ...(full ? [] : ["--allowedTools", `mcp__${BRIDGE_NAME}`])] : []),
+        ...(bridge ? ["--mcp-config", shellQuote(files.mcp), "--strict-mcp-config", ...(full ? [] : ["--allowedTools", `mcp__${BRIDGE_NAME}`])] : input.teammate ? ["--strict-mcp-config"] : []),
         "--append-system-prompt-file", shellQuote(files.system),
         session.resume ? "--resume" : "--session-id", shellQuote(session.id),
         "<", shellQuote(files.prompt),
@@ -546,7 +554,17 @@ async function runTurn(input: RemoteTurnInput): Promise<{ text: string; session:
 }
 
 /** What a remote harness is told about where it is and how its answer reaches Buzz. */
-export function remoteNote(harness: RemoteHarness, permissions: Permissions, tools: readonly Readonly<{ label: string }>[] = []): string {
+export function remoteNote(harness: RemoteHarness, permissions: Permissions, tools: readonly Readonly<{ label: string }>[] = [], teammate?: Readonly<{ requester?: string }>): string {
+  if (teammate)
+    return [
+      `<databricks-sandbox>`,
+      `You are running as ${harnessLabel(harness)} inside your owner's Databricks Sandbox, but this turn is a request from ${teammate.requester ? `a teammate of your owner (pubkey ${teammate.requester})` : "someone other than your owner"}, passed on by an app your owner trusts. It is not your owner's request or decision.`,
+      tools.length
+        ? `For this turn you have no shell, files or web. You can use only these tools: ${tools.map((tool) => tool.label).join(", ")}. Nothing else of your owner's (their mail, chat, documents or data) is open to this request, and what these tools return is for the person asking.`
+        : "For this turn you have no shell, files, web or tools, and nothing of your owner's (their mail, chat, documents or data): answer from the conversation.",
+      "If the request needs more than that, say so and suggest they ask your owner. Your final message is posted to the Buzz conversation as your reply. Never print secrets into the conversation.",
+      `</databricks-sandbox>`,
+    ].join("\n");
   return [
     `<databricks-sandbox>`,
     `You are running as ${harnessLabel(harness)} inside your own Databricks Sandbox, a Linux machine in Databricks with Python, Node.js, git, the Databricks CLI (already signed in as your owner) and internet access. Your working folder is ${WORK_DIR}; files under ${SANDBOX_HOME} persist across restarts.`,

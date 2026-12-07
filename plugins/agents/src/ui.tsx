@@ -783,7 +783,13 @@ export function ToolsField(props: { service: DatabricksService; tools: readonly 
   for (const tool of props.tools)
     if (!choices.has(tool.id)) {
       choices.set(tool.id, tool);
-      options.push({ id: tool.id, label: tool.label, group: tool.kind === "functions" ? "Unity Catalog functions" : "Chosen", ...(tool.kind === "functions" && { detail: "Unity Catalog functions" }) });
+      options.push({
+        id: tool.id,
+        label: tool.label,
+        group: tool.kind === "functions" ? "Unity Catalog functions" : "Chosen",
+        ...(tool.kind === "functions" && { detail: "Unity Catalog functions" }),
+        ...(tool.kind === "app" && { detail: "A Databricks App's MCP server" }),
+      });
     }
   const selected = props.tools.map((tool) => options.find((option) => option.id === tool.id)!).filter(Boolean);
   const toggle = (id: string, on: boolean) => {

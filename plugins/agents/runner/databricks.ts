@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { DatabricksClient } from "@dbx/core/client";
 import type { HttpRequest, HttpResponse } from "@dbx/core/curl";
 import type { DatabricksService } from "@dbx/core/service";
+import { isDatabricksApp } from "./http";
+import { AGENT_DIR } from "./store";
 
 /** The DEFAULT profile's host and token; re-read so a refreshed token is picked up. */
 function profile(): { host: string; token: string } {
@@ -27,15 +29,36 @@ function profile(): { host: string; token: string } {
   return { host: values.host.replace(/\/+$/, ""), token: values.token };
 }
 
+/**
+ * The token for a Databricks App's proxy (a relay or hub on Apps), read fresh each time.
+ * The Sandbox's own profile token is a service-scoped one the Apps proxy doesn't take (nor a PAT or a
+ * service principal's M2M token, as checked), so a user OAuth token the host keeps fresh in `apps-token` wins when there is one.
+ */
+export const sandboxToken = () => {
+  try {
+    const token = readFileSync(join(AGENT_DIR, "apps-token"), "utf8").trim();
+    if (token) return token;
+  } catch {
+    // none: the profile's
+  }
+  return profile().token;
+};
+
+const withoutAuthorization = (headers: Record<string, string>) => Object.fromEntries(Object.entries(headers).filter(([key]) => key.toLowerCase() !== "authorization"));
+
 async function fetchTransport(request: HttpRequest): Promise<HttpResponse> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), request.timeoutMs ?? 60_000);
   const stop = () => controller.abort(request.signal?.reason);
   request.signal?.addEventListener("abort", stop, { once: true });
   try {
+    // A Databricks App's MCP server (a hub app) is behind the Apps proxy, which wants the Apps token, not the profile's.
+    const sent = request.headers && isDatabricksApp(request.url) ? { ...withoutAuthorization(request.headers), authorization: `Bearer ${sandboxToken()}` } : request.headers;
     const response = await fetch(request.url, {
       method: request.method ?? "GET",
-      ...(request.headers && { headers: request.headers }),
+      ...(sent && { headers: sent }),
+      // The proxy's sign-in page is a refusal, not an answer.
+      ...(isDatabricksApp(request.url) && { redirect: "manual" as const }),
       ...(request.body !== undefined && { body: request.body }),
       signal: controller.signal,
     });

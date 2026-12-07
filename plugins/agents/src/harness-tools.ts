@@ -19,7 +19,7 @@ export const BRIDGE_NAME = "dbx";
 export const BRIDGE_TOOL_NAME_MAX = 54;
 
 /** What the bridge serves: the agent's tool choices, in the Sandbox's workspace. */
-export type BridgeConfig = Readonly<{ workspaceId?: string; tools: readonly ToolChoice[] }>;
+export type BridgeConfig = Readonly<{ workspaceId?: string; tools: readonly ToolChoice[]; /** The agent's pubkey, for app servers that take it. */ agent?: string }>;
 
 export const bridgeCommand = (runner: string, config: string) => ["node", runner, "mcp", config];
 

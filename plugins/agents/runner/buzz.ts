@@ -64,6 +64,42 @@ export function attestedOwner(event: Pick<NostrEvent, "tags" | "pubkey" | "kind"
 /** Buzz's admission rule: the owner's own message, or one the owner attested. */
 export const fromOwner = (event: NostrEvent, owner: string) => event.pubkey === owner || attestedOwner(event) === owner;
 
+/** The tag a trusted app (a hub app) names the person it posts for with: `["requester", <their pubkey>]`. */
+export const REQUESTER_TAG = "requester";
+
+/** Who a mention is from, for the requester gate (runner/store.ts TrustRule). */
+export type Admission =
+  | Readonly<{ as: "owner" }>
+  | Readonly<{ as: "teammate"; app: string; requester?: string; tools?: readonly string[] }>
+  | Readonly<{ as: "outsider" }>;
+
+/**
+ * The requester gate, checked before the owner rule: a post from a trusted
+ * app that names a requester other than the owner is that teammate's request,
+ * even when the owner attested the app (the hub posts with its owner's
+ * attestation, so without this any member's request would run as the
+ * owner's). A requester tag that isn't one clear pubkey counts as someone
+ * else's. Without trust rules, or a requester tag, it's Buzz's rule as before.
+ */
+export function admission(event: NostrEvent, owner: string, trust: readonly Readonly<{ app: string; as: string; tools?: readonly string[] }>[] = []): Admission {
+  const rule = trust.find((candidate) => candidate.as === "teammate" && candidate.app === event.pubkey);
+  const named = event.tags.filter((tag) => tag[0] === REQUESTER_TAG);
+  if (rule && named.length) {
+    const requester = named.length === 1 && HEX64.test(named[0]![1] ?? "") ? named[0]![1]! : undefined;
+    if (requester !== owner) return { as: "teammate", app: rule.app, ...(requester && { requester }), ...(rule.tools && { tools: rule.tools }) };
+  }
+  return fromOwner(event, owner) ? { as: "owner" } : { as: "outsider" };
+}
+
+/**
+ * What a teammate's turn may use: the trust rule's tool choices, or else only
+ * app MCP servers (a hub app's own, which checks who may see what).
+ * Personal sources (Slack, mail, Drive, Genie as the owner) are left out
+ * unless the rule names them.
+ */
+export const teammateTools = <T extends Readonly<{ id: string; kind: string }>>(tools: readonly T[], who: Readonly<{ tools?: readonly string[] }>) =>
+  tools.filter((tool) => (who.tools ? who.tools.includes(tool.id) : tool.kind === "app"));
+
 /** A channel's kind 39000 metadata: its type, and whether it's a Solo chat. */
 export function channelKind(metadata: Pick<NostrEvent, "tags"> | undefined): { type?: string; solo: boolean } {
   if (!metadata) return { solo: false };
