@@ -163,7 +163,9 @@ export class HttpRelay {
         for (const event of events.sort((a, b) => a.created_at - b.created_at)) {
           if (seen.has(event.id)) continue;
           seen.add(event.id);
-          from = Math.max(from, event.created_at);
+          // Never past now: a far-future created_at (a skewed clock, or a
+          // signer's choice) would move the cursor past every later event.
+          from = Math.max(from, Math.min(event.created_at, Math.floor(Date.now() / 1000)));
           onEvent(event);
         }
         if (seen.size > 2000) for (const id of [...seen].slice(0, 1000)) seen.delete(id);
