@@ -72,6 +72,8 @@ export type HostedConfig = {
   instructions: string;
   /** Where the runner sends requests when the community's URL is a tunnel's (a relay on Databricks Apps); set by a preset. */
   relayEndpoint?: string;
+  /** "nostr": never send the Databricks token, even to a relay on Databricks Apps (unset: only a Databricks App gets it); set by a preset. */
+  relayAuth?: "nostr";
   /** The requester gate's trust rules (runner/store.ts TrustRule); set by a preset. Unset: only the owner's requests. */
   trust?: TrustRule[];
 };
@@ -105,6 +107,7 @@ export function normalizeHosted(value: unknown): HostedConfig {
     ...(omnigent && { omnigent }),
     ...(kind === "slack" && { slack: { conversations: normalizeConversations(config.slack?.conversations) } }),
     ...(endpointOf(config.relayEndpoint) && { relayEndpoint: endpointOf(config.relayEndpoint)! }),
+    ...(config.relayAuth === "nostr" && { relayAuth: "nostr" as const }),
     ...(kind !== "slack" && normalizeTrust(config.trust).length && { trust: normalizeTrust(config.trust) }),
   };
 }
@@ -217,6 +220,7 @@ export function runnerConfigOf(record: HostedRecord, host?: string, workspaceId?
     ...(config.kind === "sandbox" && config.tools.length && { tools: config.tools }),
     ...(config.kind === "slack" && { slack: { conversations: config.slack?.conversations ?? [] } }),
     ...(config.relayEndpoint && { relayEndpoint: config.relayEndpoint }),
+    ...(config.relayAuth && { relayAuth: config.relayAuth }),
     ...(config.trust?.length && { trust: config.trust }),
   };
 }

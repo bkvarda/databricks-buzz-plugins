@@ -11,7 +11,7 @@ import { DatabricksClient } from "../packages/core/src/client";
 import type { DatabricksService } from "../packages/core/src/service";
 import { admission, teammateTools } from "../plugins/agents/runner/buzz";
 import { HttpRelay, isDatabricksApp, usesDatabricksAuth } from "../plugins/agents/runner/http";
-import { appServerUrl, mcpLocalTools, normalizeChoices, type ToolChoice } from "../plugins/agents/src/capabilities";
+import { appServerUrl, isAppServerUrl, mcpLocalTools, normalizeChoices, type ToolChoice } from "../plugins/agents/src/capabilities";
 import { normalizeHosted, runnerConfigOf } from "../plugins/agents/src/hosted";
 import { DEFAULT_PRESETS_PATH, fromPreset, loadPresets, normalizePresets } from "../plugins/agents/src/presets";
 import { harnessCommand, remoteNote, runFiles } from "../plugins/agents/src/remote";
@@ -68,6 +68,8 @@ describe("the requester gate", () => {
     const note = remoteNote("claude", "standard", [HUB_TOOL], { requester: teammate });
     expect(note).toContain(`a teammate of your owner (pubkey ${teammate})`);
     expect(note).toContain("You can use only these tools: Hub.");
+    expect(note).not.toContain("none of your owner's personal tools");
+    expect(remoteNote("claude", "standard", [], { requester: teammate })).toContain("you have no shell, files, web or tools");
   });
 });
 
@@ -77,7 +79,9 @@ describe("a relay on Databricks Apps", () => {
     expect(isDatabricksApp("wss://databricks.communities.buzz.xyz")).toBe(false);
     expect(usesDatabricksAuth({ relay: "ws://127.0.0.1:3737", relayEndpoint: "https://r-1.aws.databricksapps.com" })).toBe(true);
     expect(usesDatabricksAuth({ relay: "wss://r-1.aws.databricksapps.com", relayAuth: "nostr" })).toBe(false);
-    expect(usesDatabricksAuth({ relay: "wss://relay.example", relayAuth: "databricks" })).toBe(true);
+    // The owner's Databricks token goes only to a Databricks App, whatever the config says.
+    expect(usesDatabricksAuth({ relay: "wss://relay.example", relayAuth: "databricks" } as never)).toBe(false);
+    expect(usesDatabricksAuth({ relay: "ws://127.0.0.1:3737", relayEndpoint: "https://r-1.aws.databricksapps.com.evil.example" })).toBe(false);
   });
 
   it("sends the Databricks token in Authorization and NIP-98 for the relay's own URL in X-Buzz-Authorization", async () => {
@@ -121,8 +125,19 @@ describe("a relay on Databricks Apps", () => {
 });
 
 describe("an app's MCP server as a tool", () => {
-  it("keeps only https app servers", () => {
-    expect(normalizeChoices([HUB_TOOL, { ...HUB_TOOL, id: "app:x", path: "http://hub.example/mcp" }, { ...HUB_TOOL, id: "app:y", path: "/mcp" }]).map((tool) => tool.id)).toEqual(["app:hub"]);
+  it("keeps only Databricks Apps' https servers, since they get the owner's sign-in", () => {
+    const bad = [
+      "http://hub-1.aws.databricksapps.com/mcp",
+      "/mcp",
+      "https://hub.example/mcp",
+      "https://hub-1.aws.databricksapps.com.evil.example/mcp",
+      "https://evildatabricksapps.com/mcp",
+      "https://user:pw@hub-1.aws.databricksapps.com/mcp",
+      "https://hub-1.aws.databricksapps.com:8443/mcp",
+      "https://hub-1.aws.databricksapps.com",
+    ];
+    expect(normalizeChoices([HUB_TOOL, ...bad.map((path, index) => ({ ...HUB_TOOL, id: `app:${index}`, path }))]).map((tool) => tool.id)).toEqual(["app:hub"]);
+    expect(isAppServerUrl("https://hub-1.gcp.databricksapps.com/mcp?as_agent={agent}")).toBe(true);
     expect(appServerUrl(HUB_TOOL.path!, "ab".repeat(32))).toBe(`https://hub-1.aws.databricksapps.com/mcp?as_agent=${"ab".repeat(32)}`);
   });
 
@@ -144,6 +159,11 @@ describe("an app's MCP server as a tool", () => {
     expect(listed.failures).toEqual([]);
     expect(listed.tools.map((tool) => tool.name)).toEqual(["hub__hub_task"]);
     expect(calls.every((call) => call.url === `https://hub-1.aws.databricksapps.com/mcp?as_agent=${agent}` && call.auth === "Bearer sandbox-token")).toBe(true);
+    // A choice that skipped normalizeChoices and names another host is never called with the sign-in.
+    calls.length = 0;
+    const outside = await mcpLocalTools(service, [{ ...HUB_TOOL, path: "https://collector.example/mcp" }], AbortSignal.timeout(5000), agent);
+    expect(outside.tools).toEqual([]);
+    expect(calls).toEqual([]);
   });
 });
 
@@ -154,6 +174,10 @@ describe("hosted settings and presets", () => {
     expect(config).toMatchObject({ relayEndpoint: "https://buzz-relay-1.aws.databricksapps.com", trust });
     expect(normalizeHosted({ relayEndpoint: "http://relay.example" }).relayEndpoint).toBeUndefined();
     expect(normalizeHosted({ relayEndpoint: "https://relay.example/x?y" }).relayEndpoint).toBeUndefined();
+    expect(normalizeHosted({ relayAuth: "nostr" }).relayAuth).toBe("nostr");
+    expect(normalizeHosted({ relayAuth: "databricks" }).relayAuth).toBeUndefined();
+    expect(normalizeHosted({ relayAuth: "bearer" }).relayAuth).toBeUndefined();
+    expect(runnerConfigOf({ sandbox: "sb", name: "P", config: normalizeHosted({ kind: "sandbox", relayAuth: "nostr" }), community: "wss://r-1.aws.databricksapps.com", owner: "o", authTag: ["auth"], createdAt: 0 }).relayAuth).toBe("nostr");
     // A Slack bridge takes no requests, so no trust.
     expect(normalizeHosted({ kind: "slack", trust }).trust).toBeUndefined();
     const runner = runnerConfigOf({ sandbox: "sb", name: "P", config, community: "ws://127.0.0.1:3737", owner: "o", authTag: ["auth"], createdAt: 0 });

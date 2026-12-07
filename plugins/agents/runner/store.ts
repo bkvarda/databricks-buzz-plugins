@@ -52,8 +52,8 @@ export type RunnerConfig = Readonly<{
   relay: string;
   /** Where requests go when that's another address (a relay on Databricks Apps whose clients use a tunnel's URL). */
   relayEndpoint?: string;
-  /** "databricks": the relay is behind the Databricks Apps proxy, so requests carry the Sandbox's Databricks token. Unset: when the endpoint is a Databricks App. */
-  relayAuth?: "databricks" | "nostr";
+  /** Requests carry the Databricks token only when they go to a Databricks App; "nostr" turns that off too. */
+  relayAuth?: "nostr";
   /** The requester gate: unset or empty, only the owner (and what they attested) is answered, as before. */
   trust?: readonly TrustRule[];
   /** The owner's pubkey (hex): only their mentions, or ones they attested, are answered. */

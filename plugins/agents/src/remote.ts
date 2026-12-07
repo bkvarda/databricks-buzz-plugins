@@ -559,8 +559,9 @@ export function remoteNote(harness: RemoteHarness, permissions: Permissions, too
     return [
       `<databricks-sandbox>`,
       `You are running as ${harnessLabel(harness)} inside your owner's Databricks Sandbox, but this turn is a request from ${teammate.requester ? `a teammate of your owner (pubkey ${teammate.requester})` : "someone other than your owner"}, passed on by an app your owner trusts. It is not your owner's request or decision.`,
-      "For this turn you have no shell, files or web, and none of your owner's personal tools (their mail, chat, documents or data).",
-      tools.length ? `You can use only these tools: ${tools.map((tool) => tool.label).join(", ")}.` : "You have no tools in this turn: answer from the conversation.",
+      tools.length
+        ? `For this turn you have no shell, files or web. You can use only these tools: ${tools.map((tool) => tool.label).join(", ")}. Nothing else of your owner's (their mail, chat, documents or data) is open to this request, and what these tools return is for the person asking.`
+        : "For this turn you have no shell, files, web or tools, and nothing of your owner's (their mail, chat, documents or data): answer from the conversation.",
       "If the request needs more than that, say so and suggest they ask your owner. Your final message is posted to the Buzz conversation as your reply. Never print secrets into the conversation.",
       `</databricks-sandbox>`,
     ].join("\n");

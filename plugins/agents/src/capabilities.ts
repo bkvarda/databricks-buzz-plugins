@@ -22,6 +22,20 @@ export type ToolChoice = Readonly<{
 }>;
 
 /** An app MCP server's URL for one agent: `{agent}` becomes its pubkey (e.g. a hub's `?as_agent={agent}`). */
+/**
+ * An app's MCP server gets the owner's Databricks sign-in, so it must be a Databricks App:
+ * https, a host under databricksapps.com, no credentials or port in the URL.
+ */
+export function isAppServerUrl(path: unknown): path is string {
+  if (typeof path !== "string" || !/^https:\/\/[^/?#\s]+\//.test(path)) return false;
+  try {
+    const url = new URL(path.replace(/\{agent\}/g, "x"));
+    return url.protocol === "https:" && !url.username && !url.password && !url.port && /^[a-z0-9-]+(\.[a-z0-9-]+)*\.databricksapps\.com$/.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export const appServerUrl = (path: string, agent: string | undefined) => path.replace(/\{agent\}/g, encodeURIComponent(agent ?? ""));
 
 export const GENIE_ONE_CHOICE: ToolChoice = { id: "genie-one", kind: "genie-one", label: "Genie One" };
@@ -35,8 +49,8 @@ export function normalizeChoices(value: unknown): ToolChoice[] {
     const choice = item as Partial<ToolChoice>;
     if (typeof choice?.id !== "string" || typeof choice.label !== "string" || typeof choice.kind !== "string") return [];
     if (["service", "connection", "functions"].includes(choice.kind) && !(typeof choice.path === "string" && choice.path.startsWith("/"))) return [];
-    // An app's server is an https URL of its own (never a workspace path, and never plain http).
-    if (choice.kind === "app" && !(typeof choice.path === "string" && /^https:\/\/[^/?#\s]+\//.test(choice.path))) return [];
+    // An app's server is a Databricks App's https URL (never a workspace path, plain http or any other host).
+    if (choice.kind === "app" && !isAppServerUrl(choice.path)) return [];
     return [{ id: choice.id, kind: choice.kind as ToolChoice["kind"], label: choice.label, ...(choice.path && { path: choice.path }) }];
   });
 }
@@ -154,7 +168,8 @@ export async function mcpLocalTools(
   /** The calling agent, for app servers that take it (`{agent}` in their URL). */
   agent?: string,
 ): Promise<{ tools: LocalTool[]; problems: string[]; failures: ToolFailure[] }> {
-  const servers = choices.filter((choice) => choice.path);
+  // Checked again here, for choices that didn't come through normalizeChoices: the sign-in goes only to a Databricks App.
+  const servers = choices.filter((choice) => choice.path && (choice.kind !== "app" || isAppServerUrl(choice.path)));
   if (!servers.length) return { tools: [], problems: [], failures: [] };
   const client = await service.ready(signal);
   const workspaceId = workspaceIdOf(service);

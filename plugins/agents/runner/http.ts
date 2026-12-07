@@ -48,9 +48,12 @@ export const isDatabricksApp = (url: string) => {
   }
 };
 
-/** Whether requests carry a Databricks token: set by `relayAuth`, else when requests go to a Databricks App. */
-export const usesDatabricksAuth = (config: Readonly<{ relay: string; relayEndpoint?: string; relayAuth?: "databricks" | "nostr" }>) =>
-  config.relayAuth ? config.relayAuth === "databricks" : isDatabricksApp(config.relayEndpoint ?? config.relay);
+/**
+ * Whether requests carry the owner's Databricks token: only when they go to a Databricks App (whose
+ * proxy wants it), never to any other host, and not when `relayAuth` is "nostr".
+ */
+export const usesDatabricksAuth = (config: Readonly<{ relay: string; relayEndpoint?: string; relayAuth?: "nostr" }>) =>
+  config.relayAuth !== "nostr" && isDatabricksApp(config.relayEndpoint ?? config.relay);
 
 export class HttpRelay {
   /** The relay's own URL, as NIP-98 names it. */
