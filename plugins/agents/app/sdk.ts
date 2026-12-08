@@ -157,6 +157,11 @@ export type BuzzAppOptions = Readonly<{
   refreshMs?: number;
   /** How often it checks for mentions. */
   pollMs?: number;
+  /**
+   * Answers a path under /api/ that has no route (other than /api/status) with a JSON 404 instead of the status page, so
+   * a client asking an app that hasn't got a route yet hears "no such route", not an HTML page with 200.
+   */
+  apiNotFound?: boolean;
   log?(line: string): void;
   env?: NodeJS.ProcessEnv;
 }>;
@@ -249,6 +254,10 @@ export class BuzzApp {
       if (url.pathname.startsWith("/api/status")) {
         response.writeHead(200, { "content-type": "application/json" });
         return response.end(JSON.stringify(status));
+      }
+      if (this.options.apiNotFound && url.pathname.startsWith("/api/")) {
+        response.writeHead(404, { "content-type": "application/json" });
+        return response.end(JSON.stringify({ error: `No route ${request.method ?? "GET"} ${url.pathname}.` }));
       }
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(statusPage(status));
