@@ -251,7 +251,8 @@ export class BuzzApp {
       const route = this.routes.get(url.pathname);
       if (route) return void this.serve(route, request, url, response);
       const status = this.status();
-      if (url.pathname.startsWith("/api/status")) {
+      // (Only /api/status itself: a prefix match would answer /api/status2 with the status, not its own 404.)
+      if (url.pathname === "/api/status" || url.pathname === "/api/status/") {
         response.writeHead(200, { "content-type": "application/json" });
         return response.end(JSON.stringify(status));
       }

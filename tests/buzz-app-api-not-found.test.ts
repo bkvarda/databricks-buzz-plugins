@@ -41,12 +41,22 @@ describe("a path with no route", () => {
     }
   });
 
+  it("takes only /api/status itself as the status, not a path that starts with it", async () => {
+    const base = await serve({ apiNotFound: true });
+    for (const path of ["/api/status2", "/api/statusx/y"]) {
+      const reply = await fetch(`${base}${path}`);
+      expect(reply.status).toBe(404);
+      expect(await reply.json()).toEqual({ error: `No route GET ${path}.` });
+    }
+  });
+
   it("still serves its routes, /api/status and the status page with apiNotFound on", async () => {
     const base = await serve({ apiNotFound: true });
     expect(await (await fetch(`${base}/api/known`)).json()).toEqual({ ok: true });
     const status = await fetch(`${base}/api/status`);
     expect(status.status).toBe(200);
     expect(await status.json()).toHaveProperty("state");
+    expect(await (await fetch(`${base}/api/status/`)).json()).toHaveProperty("state");
     for (const path of ["/", "/anything", "/apiary"]) {
       const page = await fetch(`${base}${path}`);
       expect(page.status).toBe(200);
