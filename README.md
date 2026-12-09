@@ -4,7 +4,7 @@
 > **No longer updated.** These plugins moved to Databricks' internal Factory repo, and this copy is frozen at 3636d45. Existing installs keep working at that version. Please don't open new issues or pull requests here.
 
 > [!WARNING]
-> **Experimental. Not officially supported by Databricks.** These plugins are an experimental project. They aren't a Databricks product, Databricks doesn't support them, and they can change or break without notice. Several rely on Databricks features that are themselves in Beta or preview (Sandboxes, Unity Catalog skills, domains and Pages). Use them at your own risk, and report problems as issues in this repository.
+> **Experimental. Not officially supported by Databricks.** These plugins are an experimental project. They aren't a Databricks product, Databricks doesn't support them, and they can change or break without notice. Several rely on Databricks features that are themselves in Beta or preview (Sandboxes, Unity Catalog skills, domains and Pages). Use them at your own risk.
 
 A suite of [Buzz](https://github.com/block/buzz-app) plugins that bring Databricks into conversations and agents: one sign-in, Genie with charts, runnable SQL, Databricks-powered agents with Sandboxes, long-term memory, Lakebase, and Unity Catalog skills and domains.
 
